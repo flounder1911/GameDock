@@ -1,8 +1,9 @@
 //! The button that sends the running developer build to everyone. Only GameDock Dev has it.
 //!
-//! dev-build.ps1 keeps the code of each developer build on this PC. Releasing puts exactly that
-//! code on GitHub, and GitHub then tests, builds and publishes it (see release.yml). People are
-//! offered the new version in their app and choose for themselves when to take it.
+//! GitHub makes the developer builds from the dev branch (see dev.yml), and each one knows which
+//! upload it was made from. Releasing puts exactly that code on main, and GitHub then tests, builds
+//! and publishes it (see release.yml). People are offered the new version in their app and choose
+//! for themselves when to take it. A build made on this PC has its code saved by dev-build.ps1.
 
 use super::*;
 use crate::switches::{FEATURES, Off, Switches};
@@ -11,6 +12,8 @@ use serde_json::{Value, json};
 const API: &str = "https://api.github.com/repos/xxgamerbubbaxx/GameDock";
 /// GitHub fills in most of this form from the address.
 const NEW_KEY: &str = "https://github.com/settings/personal-access-tokens/new?name=GameDock%20release%20button&description=Lets%20GameDock%20Dev%20publish%20a%20build&target_name=xxgamerbubbaxx&expires_in=90&contents=write";
+/// GitHub's newer keys only work for your own projects, so people who help out need the older kind.
+const HELPER_KEY: &str = "https://github.com/settings/tokens/new?scopes=public_repo&description=GameDock%20Dev";
 const KEY_NAME: &str = "GameDock Dev release key";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -23,18 +26,25 @@ enum Step {
     Failed(String),
 }
 
-/// The code of one build, as saved by dev-build.ps1.
+/// The code of one build.
 #[derive(Clone, Debug, serde::Deserialize)]
 struct Source {
     version: String,
-    /// The newest upload on GitHub that this code was made from.
+    /// The newest upload on main that this code was made from.
     base: String,
+    /// The code itself, as saved by dev-build.ps1. Empty when GitHub has it already.
+    #[serde(default)]
     files: std::collections::BTreeMap<String, String>,
+    /// The upload on the dev branch that GitHub made this build from.
+    #[serde(default)]
+    commit: Option<String>,
 }
 
 pub struct Desk {
     pub open: bool,
     typed: String,
+    /// Whether the person helps with someone else's GameDock. None until they say.
+    helper: Option<bool>,
     key: Option<String>,
     source: Result<Source, String>,
     step: Arc<Mutex<Step>>,
@@ -42,7 +52,7 @@ pub struct Desk {
 
 impl Default for Desk {
     fn default() -> Desk {
-        Desk { open: false, typed: String::new(), key: None, source: Err(String::new()), step: Arc::new(Mutex::new(Step::Ask)) }
+        Desk { open: false, typed: String::new(), helper: None, key: None, source: Err(String::new()), step: Arc::new(Mutex::new(Step::Ask)) }
     }
 }
 
@@ -53,6 +63,10 @@ impl Desk {
         #[cfg(feature = "shots")]
         if let Ok(k) = std::env::var("GAMEDOCK_KEY") {
             self.key = Some(k).filter(|k| !k.is_empty());
+        }
+        #[cfg(feature = "shots")]
+        if let Ok(h) = std::env::var("GAMEDOCK_HELPER") {
+            self.helper = Some(h == "yes");
         }
         self.source = source_of_this_build(data);
         let mut step = self.step.lock().unwrap_or_else(|e| e.into_inner());
@@ -178,19 +192,52 @@ impl Desk {
 
     fn ask_key(&mut self, ui: &mut Ui) {
         ui.label(RichText::new("Connect GitHub once").font(title(21.0)));
-        for line in [
-            "GitHub needs to know it's you. You make a key there that can change GameDock and nothing else.",
-            "1. Press Open GitHub and sign in. Most of the form is filled in already.",
-            "2. Under Repository access, choose Only select repositories and pick GameDock.",
-            "3. Under Permissions, check that Contents says Read and write.",
-            "4. Press Generate token, copy the key and paste it here.",
-        ] {
-            ui.add(Label::new(RichText::new(line).color(dim_color())).wrap());
+        let Some(helper) = self.helper else {
+            ui.add(Label::new(RichText::new("GitHub needs to know it's you. Each person makes a key of their own. Which one are you?").color(dim_color())).wrap());
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if button(ui, icon::OPEN, "GameDock is on my GitHub", Kind::Primary).clicked() {
+                    self.helper = Some(false);
+                }
+                if button(ui, icon::OPEN, "I was invited to help", Kind::Plain).clicked() {
+                    self.helper = Some(true);
+                }
+            });
+            ui.add_space(4.0);
+            if button(ui, icon::CLOCK, "Not now", Kind::Plain).clicked() {
+                self.open = false;
+            }
+            return;
+        };
+        let lines: &[&str] = if helper {
+            &[
+                "First accept the invitation to GameDock. GitHub sends it by email, and it's under your notifications there too.",
+                "1. Press Open GitHub and sign in to your own account. The form is filled in already: only public_repo is ticked.",
+                "2. Press Generate token at the bottom, copy the key and paste it here.",
+                "This kind of key can change all of your own public projects too, so keep it to yourself.",
+            ]
+        } else {
+            &[
+                "You make a key that can change GameDock and nothing else.",
+                "1. Press Open GitHub and sign in. Most of the form is filled in already.",
+                "2. Under Repository access, choose Only select repositories and pick GameDock.",
+                "3. Under Permissions, check that Contents says Read and write.",
+                "4. Press Generate token, copy the key and paste it here.",
+            ]
+        };
+        for line in lines {
+            ui.add(Label::new(RichText::new(*line).color(dim_color())).wrap());
         }
         ui.add_space(4.0);
-        if button(ui, icon::OPEN, "Open GitHub", Kind::Plain).clicked() {
-            let _ = open(NEW_KEY, "", None);
-        }
+        ui.horizontal(|ui| {
+            if button(ui, icon::OPEN, "Open GitHub", Kind::Plain).clicked() {
+                let _ = open(if helper { HELPER_KEY } else { NEW_KEY }, "", None);
+            }
+            if button(ui, icon::REFRESH, "Back", Kind::Plain).clicked() {
+                self.typed.clear();
+                self.helper = None;
+            }
+        });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             if button(ui, icon::DOWNLOAD, "Paste", Kind::Plain).clicked() {
@@ -201,9 +248,10 @@ impl Desk {
         });
         ui.add(Label::new(RichText::new("Windows keeps the key safe on this PC. Don't share it with anyone, not even in a chat.").color(dim_color()).font(body(12.5))).wrap());
         let typed = self.typed.trim().to_string();
-        let right = typed.starts_with("github_pat_") && typed.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        let start = if helper { "ghp_" } else { "github_pat_" };
+        let right = right_key(&typed, start);
         if !typed.is_empty() && !right {
-            note(ui, icon::WARNING, BAD, "That isn't the right kind of key. It starts with github_pat_.");
+            note(ui, icon::WARNING, BAD, &format!("That isn't the right kind of key. It starts with {start}."));
         }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -222,7 +270,15 @@ impl Desk {
     }
 }
 
+fn right_key(typed: &str, start: &str) -> bool {
+    typed.len() > start.len() && typed.starts_with(start) && typed.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 fn source_of_this_build(data: &Path) -> Result<Source, String> {
+    // GitHub writes these into the builds it makes.
+    if let (Some(commit), Some(base)) = (option_env!("GAMEDOCK_COMMIT"), option_env!("GAMEDOCK_BASE")) {
+        return Ok(Source { version: VERSION.into(), base: base.into(), files: Default::default(), commit: Some(commit.into()) });
+    }
     let missing = "GameDock doesn't have the code of this build. Update to the newest developer build first, then press the button again.";
     let me = std::env::current_exe().and_then(std::fs::read).map_err(|_| missing)?;
     let text = std::fs::read_to_string(data.join("dev").join("source").join(format!("{}.json", updater::hash_of(&me)))).map_err(|_| missing)?;
@@ -267,7 +323,7 @@ fn ask(net: &ureq::Agent, key: Option<&str>, url: &str, body: Option<(&str, Valu
 fn refused(status: u16, v: &Value) -> String {
     match status {
         401 => "GitHub doesn't accept this key any more. Press Use another key and make a new one.".into(),
-        403 | 404 => "This key isn't allowed to change GameDock. Make a new one for the GameDock repository, with Contents set to Read and write.".into(),
+        403 | 404 => "This key isn't allowed to change GameDock. If you were invited to help, accept the invitation on GitHub first. Otherwise make a new key for the GameDock repository, with Contents set to Read and write.".into(),
         _ => format!("GitHub said no: {} (error {status}). Nothing was released.", v["message"].as_str().unwrap_or("no reason given")),
     }
 }
@@ -303,12 +359,26 @@ fn publish(net: &ureq::Agent, api: &str, key: &str, source: &Source, tell: &dyn 
     }
 
     tell(Step::Working("Sending the code to GitHub"));
-    let files: Vec<Value> = source.files.iter().map(|(path, text)| json!({ "path": path, "mode": "100644", "type": "blob", "content": text })).collect();
-    let tree = id(&send("POST", "/git/trees", json!({ "tree": files }))?, "sha")?;
-    // GitHub's private address, so no real one ends up in public.
-    let (login, number) = (repo["owner"]["login"].as_str().unwrap_or("xxgamerbubbaxx"), repo["owner"]["id"].as_u64().unwrap_or(0));
-    let author = json!({ "name": login, "email": format!("{number}+{login}@users.noreply.github.com") });
-    let commit = json!({ "message": message(&source.version), "tree": tree, "parents": [source.base], "author": author });
+    let mut parents = vec![source.base.clone()];
+    let tree = match &source.commit {
+        // The code is on GitHub already. Naming its upload as well keeps the two branches together.
+        Some(made_from) => {
+            let (status, v) = get(&format!("/git/commits/{made_from}"))?;
+            if status != 200 {
+                return Err(refused(status, &v));
+            }
+            if *made_from != source.base {
+                parents.push(made_from.clone());
+            }
+            id(&v["tree"], "sha")?
+        }
+        None => {
+            let files: Vec<Value> = source.files.iter().map(|(path, text)| json!({ "path": path, "mode": "100644", "type": "blob", "content": text })).collect();
+            id(&send("POST", "/git/trees", json!({ "tree": files }))?, "sha")?
+        }
+    };
+    let author = person(net, api, key, &repo["owner"]);
+    let commit = json!({ "message": message(&source.version), "tree": tree, "parents": parents, "author": author });
     let commit = id(&send("POST", "/git/commits", commit)?, "sha")?;
 
     tell(Step::Working("Starting the release"));
@@ -318,7 +388,21 @@ fn publish(net: &ureq::Agent, api: &str, key: &str, source: &Source, tell: &dyn 
             return Err(e);
         }
     }
+    if source.commit.is_some() {
+        // The next developer build starts from here. When someone has already added more to the dev
+        // branch, GitHub refuses, and their next upload has to bring the two together.
+        let _ = send("PATCH", "/git/refs/heads/dev", json!({ "sha": commit, "force": false }));
+    }
     Ok(commit)
+}
+
+/// Whose key this is, with GitHub's private address, so no real one ends up in public.
+fn person(net: &ureq::Agent, api: &str, key: &str, owner: &Value) -> Value {
+    let user = format!("{}/user", api.split("/repos/").next().unwrap_or(api));
+    let me = ask(net, Some(key), &user, None).ok().filter(|a| a.0 == 200).map(|a| a.1);
+    let who = me.as_ref().filter(|v| v["login"].is_string() && v["id"].is_u64()).unwrap_or(owner);
+    let (login, number) = (who["login"].as_str().unwrap_or("xxgamerbubbaxx"), who["id"].as_u64().unwrap_or(0));
+    json!({ "name": login, "email": format!("{number}+{login}@users.noreply.github.com") })
 }
 
 /// The upload's message is also what people read before they update.
@@ -501,8 +585,7 @@ fn set_switch(net: &ureq::Agent, api: &str, key: &str, id: &str, name: &str, on:
         send("POST", "/git/refs", json!({ "ref": "refs/heads/switches", "sha": sha }))?;
     }
     let (_, repo) = get("")?;
-    let (login, number) = (repo["owner"]["login"].as_str().unwrap_or("xxgamerbubbaxx"), repo["owner"]["id"].as_u64().unwrap_or(0));
-    let me = json!({ "name": login, "email": format!("{number}+{login}@users.noreply.github.com") });
+    let me = person(net, api, key, &repo["owner"]);
     let text = serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?;
     let mut body = json!({ "message": format!("Switch {} {name}", if on { "on" } else { "off" }), "content": to_base64(text.as_bytes()), "branch": "switches", "author": me, "committer": me });
     if let Some(sha) = file {
@@ -639,7 +722,7 @@ mod tests {
             *replies.iter_mut().find(|r| r.0 == c.0).unwrap() = c.clone();
         }
         let (url, log) = pretend(replies);
-        let source = Source { version: "0.6.1".into(), base: "base".into(), files: [("Cargo.toml".to_string(), "a \"b\"\n".to_string()), ("src/x.rs".into(), "é".into())].into() };
+        let source = Source { version: "0.6.1".into(), base: "base".into(), files: [("Cargo.toml".to_string(), "a \"b\"\n".to_string()), ("src/x.rs".into(), "é".into())].into(), commit: None };
         let result = publish(&ureq::agent(), &url, "github_pat_test", &source, &|_| {});
         let log = log.lock().unwrap().clone();
         (result, log)
@@ -658,6 +741,43 @@ mod tests {
         assert!(commit["message"].as_str().unwrap().starts_with("GameDock 0.6.1\n\n- "));
         assert_eq!(body("PATCH /git/refs/heads/main"), json!({ "sha": "commit", "force": false }));
         assert!(log.last().unwrap().0.starts_with("PATCH"), "people are only affected by the very last step");
+    }
+
+    #[test]
+    fn a_github_build_releases_its_own_upload() {
+        let from = |head: &'static str, user: (u16, Value)| {
+            let mut replies = good();
+            replies.retain(|r| r.0 != "POST /git/trees");
+            replies.iter_mut().find(|r| r.0 == "GET /git/ref/heads/main").unwrap().2 = json!({ "object": { "sha": head } });
+            replies.push(("GET /git/commits/devup", 200, json!({ "tree": { "sha": "devtree" } })));
+            replies.push(("GET /user", user.0, user.1));
+            replies.push(("PATCH /git/refs/heads/dev", 422, json!({ "message": "not a fast forward" })));
+            let (url, log) = pretend(replies);
+            let source = Source { version: "0.6.1".into(), base: "base".into(), files: Default::default(), commit: Some("devup".into()) };
+            let result = publish(&ureq::agent(), &url, "github_pat_test", &source, &|_| {});
+            let log = log.lock().unwrap().clone();
+            (result, log)
+        };
+        let (result, log) = from("base", (200, json!({ "login": "helper", "id": 9 })));
+        assert_eq!(result.as_deref(), Ok("commit"), "a dev branch that moved on doesn't undo the release");
+        let commit = &log.iter().find(|l| l.0 == "POST /git/commits").unwrap().1;
+        assert_eq!((&commit["tree"], &commit["parents"]), (&json!("devtree"), &json!(["base", "devup"])));
+        assert_eq!(commit["author"], json!({ "name": "helper", "email": "9+helper@users.noreply.github.com" }));
+        assert!(!log.iter().any(|l| l.0 == "POST /git/trees"), "nothing is uploaded again");
+        assert!(log.iter().position(|l| l.0.ends_with("heads/main") && l.0.starts_with("PATCH")) < log.iter().position(|l| l.0 == "PATCH /git/refs/heads/dev"));
+
+        let (_, log) = from("base", (403, json!({})));
+        assert_eq!(log.iter().find(|l| l.0 == "POST /git/commits").unwrap().1["author"]["name"], "someone");
+        let (result, log) = from("moved", (403, json!({})));
+        assert!(result.unwrap_err().contains("newer changes"));
+        assert!(!log.iter().any(|l| l.0.starts_with("P")), "nothing is changed");
+    }
+
+    #[test]
+    fn keys_are_told_apart() {
+        for (typed, start, right) in [("ghp_a1", "ghp_", true), ("github_pat_a_1", "github_pat_", true), ("github_pat_a", "ghp_", false), ("ghp_a", "github_pat_", false), ("ghp_", "ghp_", false), ("ghp_a b", "ghp_", false)] {
+            assert_eq!(right_key(typed, start), right, "{typed}");
+        }
     }
 
     #[test]

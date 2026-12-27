@@ -3848,9 +3848,9 @@ impl eframe::App for App {
         self.receive(&ctx);
         let mut acts = Vec::new();
         self.keys_and_drops(&ctx, &mut acts);
-        // People leave GameDock open for days. Developer builds are on this PC, so looking costs next to nothing.
+        // People leave GameDock open for days. Developer builds come more often, so GameDock Dev looks more often.
         let time = ctx.input(|i| i.time);
-        if time - self.looked > if cfg!(feature = "dev") { 30.0 } else { 3.0 * 3600.0 } && self.busy.is_none() {
+        if time - self.looked > if cfg!(feature = "dev") { 120.0 } else { 3.0 * 3600.0 } && self.busy.is_none() {
             self.looked = time;
             self.check_update(&ctx, false);
         }
