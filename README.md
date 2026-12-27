@@ -30,6 +30,7 @@ After that, GameDock updates itself. When a new version is out, an **Update** bu
 - **Shows your year in games**, counted on your own PC.
 - **Lists free games** that Epic and Steam are giving away, and popular free-to-play games.
 - **Blocks most ads** on the sites that open inside it, except on Nexus Mods. You can switch that off in Settings.
+- **Lets you make your own games.** Draw jump-and-run or explore levels, play them right there, and send them to friends as a code.
 - **Picks a game for you** when you can't decide.
 - **Installs mods with one click.** Minecraft mods from Modrinth are downloaded and installed with everything they need. Other sites open inside GameDock: press the site's own download button and GameDock does the rest.
 - **Installs mods you already downloaded** (.zip, .7z, .rar, .scs, .jar) and removes them again, putting back any file they replaced.
@@ -50,7 +51,8 @@ No check catches everything. Only install mods you trust.
 - Nexus Mods needs a free account and asks you to sign in on its own page inside GameDock. GameDock never sees your password. You can sign out again under Settings.
 - The sites inside GameDock use Microsoft Edge WebView2, which comes with Windows 11.
 - When you open a game's page, its name may be sent to Nexus Mods to look for mods. Nothing else is shared unless you turn on friends.
-- Friends is off until you turn it on. Then the friends server keeps your chosen name, your code, your friends list and the game you're playing now. Only friends you accept see when you're online and what you play. Your name also shows to people you send a request to and to anyone who enters your code. To limit abuse, a scrambled form of your internet address is kept for about a day when you join. "Turn off friends" deletes your name, code and friends list. The server's code is in the `server` folder. It runs on Cloudflare, with its request log turned off.
+- When you start using Friends, others can find you by your GameDock name, and GameDock tells you so first. They see your name and nothing else. Switch it off in Settings under Privacy, and you can only be added with your code.
+- Friends is off until you turn it on. Then the friends server keeps your chosen name, your code, your friends list and the game you're playing now. Only friends you accept see when you're online and what you play. Your name also shows to people you send a request to, to anyone who enters your code, and to people who search for it unless you switched that off. To limit abuse, a scrambled form of your internet address is kept for about a day when you join. "Turn off friends" deletes your name, code and friends list. The server's code is in the `server` folder. It runs on Cloudflare, with its request log turned off.
 - When you add a game by hand, its name is looked up in Steam's public search to find the right artwork.
 - Opening a game's page also looks up that game's name on Thunderstore and GameBanana, to see whether they have mods for it.
 - Opening a game's news asks Steam for that game's updates. Leaks come from the public feeds of seven news sites, which aren't told which games you have.

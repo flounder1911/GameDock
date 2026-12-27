@@ -2,8 +2,12 @@
 
 GameDock shows these under Settings, and once after each update. Newest first.
 
-## 0.8.3
-- More than one person can work on GameDock now. Nothing changes in the app itself.
+## 0.9.0
+- Make your own games inside GameDock: draw levels with coins, enemies, keys and springs, and play them right away. Press Make a game on the left.
+- Send a game to a friend as a code. They paste it in GameDock and play it.
+- Find people on GameDock by name and send them a friend request. GameDock asks you first, and you can switch being found off in Settings under Privacy.
+- A new startup animation that runs smoothly.
+- Free games: Get it free now opens Epic's own launcher, where you're already signed in. When one store doesn't answer, you still see the others.
 
 ## 0.8.2
 - Open any website inside GameDock, not just the ones on its list. Type an address or search at the top of the page, or press Other websites on a game's page.
