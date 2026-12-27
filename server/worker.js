@@ -6,6 +6,9 @@
 //
 // People who want the same friends and settings on every PC can make an account. That adds a few
 // settings and nothing about who they are. Another PC joins with a code that works once.
+//
+// People can be found by their name if their app said so. It asks them first, and finding shows a
+// name and nothing else.
 
 const ONLINE_FOR = 150; // seconds since the app last checked in
 const MAX_LINKS = 300;
@@ -14,6 +17,10 @@ const JOINS_A_DAY = 10; // per internet connection
 const ACCOUNTS_A_DAY = 10; // per internet connection
 const CODES_A_DAY = 30; // tries per internet connection
 const PAIR_FOR = 600; // seconds
+const FINDS_A_DAY = 400; // per internet connection
+const FOUND = 24; // people shown at once
+const REVOKED = "https://raw.githubusercontent.com/xxgamerbubbaxx/GameDock/switches/revoked.json";
+const LOOK_EVERY = 300; // seconds between looks at that list
 const MAX_PCS = 20;
 const MAX_SETTINGS = 20000;
 const LETTERS = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"; // no 0/O or 1/I/L
@@ -37,6 +44,8 @@ const TABLES = [
      pair_until INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL DEFAULT '{}', version INTEGER NOT NULL DEFAULT 0)`,
   `CREATE TABLE IF NOT EXISTS pcs (id INTEGER PRIMARY KEY AUTOINCREMENT, secret TEXT NOT NULL UNIQUE, account INTEGER NOT NULL)`,
   `CREATE INDEX IF NOT EXISTS pcs_account ON pcs (account)`,
+  // Only people in here can be found by name.
+  `CREATE TABLE IF NOT EXISTS findable (person INTEGER PRIMARY KEY)`,
 ];
 let ready = false;
 
@@ -49,6 +58,25 @@ class Refused extends Error {
 const refuse = (text, status = 400) => {
   throw new Refused(status, text);
 };
+
+/** People whose access GameDock's maker took away. GameDock Dev keeps the list on GitHub. */
+let revoked = { at: 0, ids: new Set() };
+async function isRevoked(id) {
+  if (now() - revoked.at >= LOOK_EVERY) {
+    revoked.at = now(); // also when it fails, so GitHub being down doesn't slow everyone
+    try {
+      const answer = await fetch(REVOKED, { signal: AbortSignal.timeout(3000) });
+      if (answer.status === 404) revoked.ids = new Set();
+      else if (answer.ok) revoked.ids = new Set((await answer.json()).ids);
+    } catch (e) {
+      console.error(e); // the last known list stays
+    }
+  }
+  return revoked.ids.has(id);
+}
+async function mustBeWelcome(me) {
+  if (me && (await isRevoked(me.id))) refuse("GameDock's maker turned off your access to Friends.", 403);
+}
 
 const now = () => Math.floor(Date.now() / 1000);
 const today = () => Math.floor(now() / 86400);
@@ -122,6 +150,7 @@ async function whose(db, request) {
 async function join(db, request, body) {
   const name = nameFrom(body);
   const { key: own, account, me } = await whose(db, request);
+  await mustBeWelcome(me);
   if (account && me) return { key: own, ...(await view(db, me)) };
   await limit(db, request, "", JOINS_A_DAY, "Too many people joined from this connection today. Try again tomorrow.");
   // With an account, the account's own keys are what counts, so nobody ever sees this one.
@@ -217,6 +246,7 @@ async function merge(db, from, to) {
 const gone = (db, id) => [
   db.prepare("DELETE FROM links WHERE a = ?1 OR b = ?1").bind(id),
   db.prepare("DELETE FROM blocks WHERE who = ?1 OR whom = ?1").bind(id),
+  db.prepare("DELETE FROM findable WHERE person = ?1").bind(id),
   db.prepare("UPDATE accounts SET person = NULL WHERE person = ?1").bind(id),
   db.prepare("DELETE FROM people WHERE id = ?1").bind(id),
 ];
@@ -277,7 +307,7 @@ const accountActions = {
 
 /** Everything the Friends tab shows. */
 async function view(db, me) {
-  const [links, blocked] = await db.batch([
+  const [links, blocked, find] = await db.batch([
     db
       .prepare(
         `SELECT p.id, p.name, p.playing, p.hidden, p.seen, l.ok, l.asker FROM links l
@@ -286,8 +316,9 @@ async function view(db, me) {
       )
       .bind(me.id),
     db.prepare("SELECT p.id, p.name FROM blocks b JOIN people p ON p.id = b.whom WHERE b.who = ?1").bind(me.id),
+    db.prepare("SELECT 1 FROM findable WHERE person = ?1").bind(me.id),
   ]);
-  const out = { name: me.name, code: me.code, hidden: !!me.hidden, friends: [], requests: [], sent: [], blocked: blocked.results };
+  const out = { name: me.name, code: me.code, hidden: !!me.hidden, find: find.results.length > 0, friends: [], requests: [], sent: [], blocked: blocked.results };
   for (const p of links.results) {
     const who = { id: p.id, name: p.name };
     if (p.ok) {
@@ -312,17 +343,22 @@ const actions = {
     await db.prepare("UPDATE people SET seen = ?1, playing = ?2 WHERE id = ?3").bind(now(), playing, me.id).run();
   },
 
+  /** With a friend code, or with the number of someone who was found by name. */
   async add(db, me, body) {
-    const code = String(body.code ?? "").toUpperCase().replace(/[^0-9A-Z]/g, "");
-    if (code.length !== 8) refuse("Friend codes have 8 letters and numbers, like ABCD-2345.");
-    if (code === me.code) refuse("That's your own code. Send it to a friend instead.");
+    const byName = body.id !== undefined;
+    const code = typed(body.code);
+    if (byName) otherId(body, me);
+    else if (code.length !== 8) refuse("Friend codes have 8 letters and numbers, like ABCD-2345.");
+    else if (code === me.code) refuse("That's your own code. Send it to a friend instead.");
     const { adds } = await db
       .prepare("UPDATE people SET adds = CASE WHEN adds_day = ?1 THEN adds + 1 ELSE 1 END, adds_day = ?1 WHERE id = ?2 RETURNING adds")
       .bind(today(), me.id)
       .first();
     if (adds > ADDS_A_DAY) refuse("That's a lot of friend codes for one day. Try again tomorrow.", 429);
-    const them = await db.prepare("SELECT id FROM people WHERE code = ?1").bind(code).first();
-    if (!them) refuse("Nobody has that code. Check it with your friend.", 404);
+    const them = byName
+      ? await db.prepare("SELECT person AS id FROM findable WHERE person = ?1").bind(body.id).first()
+      : await db.prepare("SELECT id FROM people WHERE code = ?1").bind(code).first();
+    if (!them) refuse(byName ? "That person can't be found any more." : "Nobody has that code. Check it with your friend.", 404);
     if (await db.prepare("SELECT 1 FROM blocks WHERE who = ?1 AND whom = ?2").bind(me.id, them.id).first()) {
       refuse("You blocked this person. Unblock them first.");
     }
@@ -335,6 +371,37 @@ const actions = {
       .prepare("INSERT INTO links (a, b, asker) VALUES (?1, ?2, ?3) ON CONFLICT (a, b) DO UPDATE SET ok = 1 WHERE asker <> excluded.asker")
       .bind(...pair(me.id, them.id), me.id)
       .run();
+  },
+
+  /** People by name. Without a name, a few at random. Never says who is online or what they play. */
+  async find(db, me, body, request) {
+    await limit(db, request, "find", FINDS_A_DAY, "That's a lot of searching for one day. Try again tomorrow.");
+    const words = clean(body.name, 24);
+    const { results } = await db
+      .prepare(
+        `SELECT p.id, p.name FROM findable f JOIN people p ON p.id = f.person
+         WHERE p.id <> ?1 AND p.name LIKE ?2 ESCAPE '!'
+         AND NOT EXISTS (SELECT 1 FROM blocks WHERE (who = ?1 AND whom = p.id) OR (who = p.id AND whom = ?1))
+         AND NOT EXISTS (SELECT 1 FROM links WHERE (a = ?1 AND b = p.id) OR (a = p.id AND b = ?1))
+         ORDER BY ${words ? "LENGTH(p.name), p.name" : "RANDOM()"} LIMIT ?3`,
+      )
+      .bind(me.id, `%${words.replace(/[!%_]/g, "!$&")}%`, FOUND)
+      .all();
+    await isRevoked(0); // refreshes the list when it is old
+    return { people: results.filter((p) => !revoked.ids.has(p.id)) };
+  },
+
+  /** The name behind a friend code, for GameDock Dev. */
+  async who(db, me, body, request) {
+    await limit(db, request, "find", FINDS_A_DAY, "That's a lot of searching for one day. Try again tomorrow.");
+    const them = await db.prepare("SELECT id, name FROM people WHERE code = ?1").bind(typed(body.code)).first();
+    if (!them) refuse("Nobody has that code.", 404);
+    return { people: [them] };
+  },
+
+  async findable(db, me, body) {
+    const text = body.on === true ? "INSERT OR IGNORE INTO findable VALUES (?1)" : "DELETE FROM findable WHERE person = ?1";
+    await db.prepare(text).bind(me.id).run();
   },
 
   async accept(db, me, body) {
@@ -356,7 +423,10 @@ const actions = {
 
   async block(db, me, body) {
     const id = otherId(body, me);
-    const known = await db.prepare("SELECT 1 FROM links WHERE a = ?1 AND b = ?2").bind(...pair(me.id, id)).first();
+    const known = await db
+      .prepare("SELECT 1 FROM links WHERE a = ?1 AND b = ?2 UNION SELECT 1 FROM findable WHERE person = ?3")
+      .bind(...pair(me.id, id), id)
+      .first();
     if (!known) refuse("That person isn't on your list.", 404);
     await db.batch([
       db.prepare("INSERT OR IGNORE INTO blocks VALUES (?1, ?2)").bind(me.id, id),
@@ -420,7 +490,9 @@ async function handle(request, db) {
   if (forAccount) return reply(await accountActions[path](db, here, body));
   // Signed in, but friends was never turned on or was turned off on another PC.
   if (!here.me) refuse("Friends is off for this account.", 409);
-  return reply((await actions[path](db, here.me, body)) ?? (await view(db, here.me)));
+  // Everyone can always leave, or stop being found.
+  if (path !== "leave" && path !== "findable") await mustBeWelcome(here.me);
+  return reply((await actions[path](db, here.me, body, request)) ?? (await view(db, here.me)));
 }
 
 export default {
