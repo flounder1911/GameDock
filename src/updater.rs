@@ -16,6 +16,10 @@ const DOWNLOADS: &str = "https://github.com/xxgamerbubbaxx/GameDock/releases/dow
 const ZIP: &str = "GameDock-windows.zip";
 const PROGRAM: &str = "GameDock.exe";
 const LIMIT: u64 = 200_000_000;
+/// The newest developer build. GitHub replaces it each time the dev branch changes (see dev.yml).
+/// Its tag isn't a version number, so the public app never offers it.
+const DEV_ABOUT: &str = "https://github.com/xxgamerbubbaxx/GameDock/releases/download/dev/build.json";
+const DEV_PROGRAM: &str = "https://github.com/xxgamerbubbaxx/GameDock/releases/download/dev/GameDock-Dev-Setup.exe";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Update {
@@ -30,6 +34,8 @@ enum From {
     Web(String),
     /// A build that waits on this PC, for the person who makes GameDock.
     Dev(PathBuf),
+    /// A build GitHub made for everyone who works on GameDock.
+    DevWeb,
 }
 
 pub fn current() -> String {
@@ -47,14 +53,30 @@ fn dev_folder(data: &Path) -> PathBuf {
 
 /// An unpublished build that differs from the running one. Never older than it.
 fn dev_build(folder: &Path, mine: &str, now: &str) -> Option<Update> {
-    let about: Value = serde_json::from_str(fs::read_to_string(folder.join("build.json")).ok()?.trim_start_matches('\u{feff}')).ok()?;
+    let about = fs::read_to_string(folder.join("build.json")).ok()?;
+    dev_offer(&about, From::Dev(folder.into()), mine, now).filter(|_| folder.join(PROGRAM).is_file())
+}
+
+fn dev_offer(about: &str, from: From, mine: &str, now: &str) -> Option<Update> {
+    let about: Value = serde_json::from_str(about.trim_start_matches('\u{feff}')).ok()?;
     let version = about["version"].as_str()?;
-    let sha256 = about["sha256"].as_str()?.to_lowercase();
-    if numbers(version)? < numbers(now)? || sha256 == mine || !folder.join(PROGRAM).is_file() {
+    let sha256 = about["sha256"].as_str().filter(|h| h.len() == 64)?.to_lowercase();
+    if numbers(version)? < numbers(now)? || sha256 == mine {
         return None;
     }
-    let notes = about["notes"].as_str().unwrap_or("").into();
-    Some(Update { version: format!("{version} (developer build)"), notes, from: From::Dev(folder.into()), sha256 })
+    let notes = about["notes"].as_str().unwrap_or("").replace('\r', "").trim().chars().take(1500).collect();
+    Some(Update { version: format!("{version} (developer build)"), notes, from, sha256 })
+}
+
+/// The build that waits on GitHub. Asked for by its fixed address, which doesn't count towards
+/// GitHub's limit on questions.
+fn dev_web(net: &ureq::Agent, mine: &str, now: &str) -> Result<Option<Update>, String> {
+    match net.get(DEV_ABOUT).call().and_then(|mut r| r.body_mut().read_to_string()) {
+        Ok(about) => Ok(dev_offer(&about, From::DevWeb, mine, now)),
+        // There is none right now, for example while GitHub swaps in a new one.
+        Err(ureq::Error::StatusCode(404)) => Ok(None),
+        Err(_) => Err("Couldn't check for developer builds. Check your internet connection.".into()),
+    }
 }
 
 pub fn hash_of(bytes: &[u8]) -> String {
@@ -64,9 +86,12 @@ pub fn hash_of(bytes: &[u8]) -> String {
 /// The newer version, or None when this one is up to date.
 pub fn check(net: &ureq::Agent, data: &Path) -> Result<Option<Update>, String> {
     if cfg!(feature = "dev") {
-        // A published version would turn this into the public app, so only builds from this PC count.
+        // A published version would turn this into the public app, so only developer builds count.
         let mine = std::env::current_exe().and_then(fs::read).map(|b| hash_of(&b)).unwrap_or_default();
-        return Ok(dev_build(&dev_folder(data), &mine, &current()));
+        return match dev_build(&dev_folder(data), &mine, &current()) {
+            Some(here) => Ok(Some(here)),
+            None => dev_web(net, &mine, &current()),
+        };
     }
     check_web(net)
 }
@@ -118,7 +143,8 @@ pub fn numbers(version: &str) -> Option<[u64; 3]> {
 pub fn install(update: &Update, progress: &crate::progress::Progress) -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("Couldn't find GameDock's own file: {e}"))?;
     let url = match &update.from {
-        From::Web(url) => url,
+        From::Web(url) => url.as_str(),
+        From::DevWeb => DEV_PROGRAM,
         From::Dev(folder) => {
             let program = fs::read(folder.join(PROGRAM)).map_err(|e| format!("Couldn't read the developer build: {e}"))?;
             if hash_of(&program) != update.sha256 || !program.starts_with(b"MZ") {
@@ -138,9 +164,17 @@ pub fn install(update: &Update, progress: &crate::progress::Progress) -> Result<
         .call()
         .and_then(|mut r| progress.read(&mut r, LIMIT))
         .map_err(|_| "The update didn't finish downloading. Nothing was changed. Try again.".to_string())?;
-    let program = unpack(&bytes, &update.sha256)?;
+    let program = if update.from == From::DevWeb { bare(bytes, &update.sha256)? } else { unpack(&bytes, &update.sha256)? };
     swap(&exe, &program)?;
     Ok(exe)
+}
+
+/// A developer build comes as the program itself.
+fn bare(program: Vec<u8>, sha256: &str) -> Result<Vec<u8>, String> {
+    if hash_of(&program) != sha256 || !program.starts_with(b"MZ") {
+        return Err("GitHub was just swapping in a newer build, or the download was damaged. Nothing was changed. Try again in a minute.".into());
+    }
+    Ok(program)
 }
 
 fn unpack(zip: &[u8], sha256: &str) -> Result<Vec<u8>, String> {
@@ -265,6 +299,27 @@ mod tests {
         assert!(dev_build(&dir, &hash, "0.6.0").is_none(), "already running it");
         assert!(dev_build(&dir, "other", "0.7.0").is_none(), "older");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn developer_builds_from_github() {
+        let hash = "a".repeat(64);
+        let about = |version: &str, sha: &str| json!({ "version": version, "notes": "Hi\r\n", "sha256": sha }).to_string();
+        let offer = |about: &str, mine: &str, now: &str| dev_offer(about, From::DevWeb, mine, now);
+        let found = offer(&about("0.9.0", &hash.to_uppercase()), "other", "0.9.0").unwrap();
+        assert_eq!((found.version.as_str(), found.notes.as_str(), &found.sha256, &found.from), ("0.9.0 (developer build)", "Hi", &hash, &From::DevWeb));
+        assert!(offer(&about("0.9.0", &hash), &hash, "0.9.0").is_none(), "already running it");
+        assert!(offer(&about("0.8.0", &hash), "other", "0.9.0").is_none(), "older");
+        for odd in ["", "<html>", "{}", &about("dev", &hash), &about("0.9.0", "short")] {
+            assert!(offer(odd, "other", "0.9.0").is_none(), "{odd}");
+        }
+        let good = hash_of(b"MZ new");
+        assert_eq!(bare(b"MZ new".to_vec(), &good).unwrap(), b"MZ new");
+        assert!(bare(b"MZ old".to_vec(), &good).is_err());
+        assert!(bare(b"<html>".to_vec(), &hash_of(b"<html>")).is_err());
+        // The public app must not take the developer build for a new version.
+        let digest = json!(format!("sha256:{hash}"));
+        assert_eq!(newest(&[release("dev", &format!("{DOWNLOADS}dev/{ZIP}"), digest)], "0.1.0"), None);
     }
 
     #[test]

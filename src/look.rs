@@ -179,6 +179,10 @@ pub mod icon {
     pub const PERSON: &str = "\u{E77B}";
     pub const COPY: &str = "\u{E8C8}";
     pub const DICE: &str = "\u{E8B1}";
+    pub const SHOP: &str = "\u{E7BF}";
+    pub const CAMERA: &str = "\u{E722}";
+    pub const DRIVE: &str = "\u{EDA2}";
+    pub const NEXT: &str = "\u{E72A}";
     pub const BLOCK: &str = "\u{E733}";
 }
 

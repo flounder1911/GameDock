@@ -327,7 +327,8 @@ pub fn agent() -> ureq::Agent {
 pub fn agent_with(limit: Duration) -> ureq::Agent {
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
     ureq::Agent::config_builder()
-        .https_only(true)
+        // Tests talk to a pretend server on this PC. Published builds never do without encryption.
+        .https_only(!cfg!(any(test, feature = "shots")))
         .timeout_global(Some(limit))
         .user_agent(concat!("GameDock/", env!("CARGO_PKG_VERSION")))
         .tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build())

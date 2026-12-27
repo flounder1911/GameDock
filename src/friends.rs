@@ -31,6 +31,8 @@ pub struct Circle {
     pub name: String,
     pub code: String,
     pub hidden: bool,
+    /// Others can find this person by name.
+    pub find: bool,
     pub friends: Vec<Person>,
     pub requests: Vec<Person>,
     pub sent: Vec<Person>,
@@ -45,6 +47,8 @@ pub enum Ask {
     Use(String),
     /// One server action and what to say when it worked.
     Do { path: &'static str, body: Value, said: String },
+    /// Look for people by name. Empty for a few at random.
+    Find(String),
     Leave,
     /// Games whose names may be shared while they run.
     Games(Vec<Playable>),
@@ -56,6 +60,7 @@ pub enum Ask {
 pub enum Report {
     Joined { key: String, circle: Circle },
     Fresh { circle: Circle, said: Option<String> },
+    Found(Result<Vec<Person>, String>),
     Left,
     /// The server has no record of this copy's key.
     Unknown,
@@ -125,6 +130,10 @@ pub fn start(key: Option<String>, report: impl Fn(Report) + Send + 'static) -> S
                     (me.key, last, hidden) = (Some(key), None, true);
                     continue;
                 }
+                Some(Ask::Find(name)) => match me.call("find", &json!({ "name": name })) {
+                    Err(Trouble::Said(text)) => Ok(Report::Found(Err(text))),
+                    r => r.map(|v| Report::Found(Ok(people(v)))),
+                },
                 Some(Ask::Join(name, account)) => me.join(&name, account),
                 Some(Ask::Leave) => me.call("leave", &json!({})).map(|_| {
                     me.key = None;
@@ -219,6 +228,8 @@ impl Client {
             (200, None) if value.is_object() => Ok(value),
             (401, Some(_)) => Err(Trouble::Unknown),
             (409, Some("Friends is off for this account.")) => Err(Trouble::Off),
+            // The app is newer than the server.
+            (404, Some("Not found.")) => Err(said("This isn't switched on yet. Try again later.")),
             (_, Some(e)) => Err(said(e)),
             _ => Err(said("The friends server isn't working right now. Try again later.")),
         }
@@ -239,6 +250,11 @@ impl Client {
         self.key = Some(key.clone());
         Ok(Report::Joined { key, circle })
     }
+}
+
+/// The people in an answer to a search.
+pub fn people(mut v: Value) -> Vec<Person> {
+    serde_json::from_value(v["people"].take()).unwrap_or_default()
 }
 
 fn read(v: Value) -> Result<Circle, Trouble> {

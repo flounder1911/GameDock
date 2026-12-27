@@ -16,8 +16,11 @@ use crate::pad::{self, Pad};
 use crate::pictures::{Pictures, Source};
 use crate::plugins::{self, Item, Plugin};
 use crate::progress::Progress;
+use crate::gallery::Shot;
 use crate::scanner::{self, file_name};
 use crate::setup;
+use crate::shop::Item as ShopItem;
+use crate::studio::Studio;
 use crate::system::{self, Load, Pc};
 use crate::switches::Switches;
 use crate::updater::{self, Update};
@@ -31,9 +34,14 @@ use std::sync::{Arc, Mutex};
 
 #[path = "extras.rs"]
 mod extras;
+#[path = "more.rs"]
+mod more;
 #[cfg(feature = "dev")]
 #[path = "release.rs"]
 mod release;
+#[cfg(feature = "dev")]
+#[path = "stock.rs"]
+mod stock;
 
 #[derive(Clone, PartialEq)]
 enum View {
@@ -48,8 +56,19 @@ enum View {
     Notes,
     Free,
     Review,
+    /// Games people make themselves.
+    Maker,
+    Shots,
+    /// Which games to uninstall when a drive is full.
+    Space,
+    /// Games from GameDock's maker.
+    Shop,
+    #[cfg(feature = "dev")]
+    Stock,
     #[cfg(feature = "dev")]
     Switches,
+    #[cfg(feature = "dev")]
+    People,
     /// A mod site, opened from this game's page if there is one.
     Web(Option<String>),
 }
@@ -63,6 +82,8 @@ enum Filter {
     Modded,
     Unplayed,
     Store(String),
+    /// One of the person's own collections, by name.
+    Group(String),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -79,6 +100,7 @@ enum Tab {
     News,
     Graphics,
     Saves,
+    Shots,
 }
 
 /// The mod browser of the game page that is open.
@@ -116,6 +138,16 @@ enum Dialog {
     DropSave { game: String, file: PathBuf, text: String },
     Account,
     DropAccount,
+    /// Says that people can be found by name, and lets them choose.
+    Findable,
+    /// Which collections a game is in, and the name typed for a new one.
+    Groups { game: String, name: String },
+    /// Makes a collection, or changes the one called `old`.
+    Group { old: Option<String>, name: String, games: Vec<String>, sure: bool },
+    /// A screenshot. `game` is set when it was opened from that game's page.
+    Shot { file: PathBuf, game: Option<String> },
+    /// Takes a game from GameDock's store off this PC.
+    DropItem { id: String, name: String },
     /// Shown once after an update.
     WhatsNew,
 }
@@ -169,6 +201,11 @@ enum Msg {
     AccountGone(Result<(), String>),
     /// The year in review as a picture.
     Shot(ColorImage),
+    Shots(Vec<Shot>),
+    PickedShots(Option<PathBuf>),
+    CopiedShot(Option<ColorImage>),
+    Shop(Result<Vec<ShopItem>, String>),
+    GotItem(Box<ShopItem>, Result<ManualGame, String>),
     Finished(Result<String, String>),
 }
 
@@ -230,6 +267,8 @@ enum Act {
     Outside(bool),
     /// Opens what someone typed: a web address, or words to search for.
     Go(String),
+    /// Whether others may find this person by name.
+    Findable(bool),
     LoadFree,
     #[cfg(feature = "dev")]
     Release,
@@ -255,6 +294,21 @@ enum Act {
     SignOutOthers,
     DropAccount,
     Intro(bool),
+    /// Puts a game in a collection, or takes it out.
+    InGroup(String, String),
+    KeepGroup { old: Option<String>, name: String, games: Vec<String>, stay: bool },
+    DropGroup(String),
+    Uninstall(String),
+    FindShots,
+    PickShots,
+    DropShots(PathBuf),
+    CopyShot(PathBuf),
+    ShotAsPhoto(PathBuf),
+    ShowFile(PathBuf),
+    LoadShop,
+    GetItem(Box<ShopItem>),
+    Buy(String, String),
+    DropItem(String),
 }
 
 pub struct App {
@@ -300,6 +354,10 @@ pub struct App {
     friends_busy: bool,
     my_name: String,
     their_code: String,
+    /// What is typed in the box for finding people, and who was found. None while looking.
+    their_name: String,
+    found: Option<Result<Vec<Person>, String>>,
+    finding: bool,
     /// Runs from the folder the installer uses.
     installed: bool,
     /// What someone picked for the FPS estimate. None until the screen's own size is known.
@@ -341,6 +399,8 @@ pub struct App {
     desk: release::Desk,
     #[cfg(feature = "dev")]
     board: release::Board,
+    #[cfg(feature = "dev")]
+    crowd: release::Crowd,
     /// The download that belongs to `busy`.
     progress: Option<Progress>,
     shelf: Option<extras::Shelf>,
@@ -357,6 +417,10 @@ pub struct App {
     /// Frames since the review was asked for as a picture, and its size.
     snap: Option<(u32, Vec2)>,
     snap_from: Pos2,
+    studio: Studio,
+    more: more::Kept,
+    #[cfg(feature = "dev")]
+    stock: stock::Stock,
     typed_code: String,
     /// The code on screen, and until when it works. A recovery code doesn't run out.
     shown_code: Option<(String, Option<f64>)>,
@@ -418,6 +482,9 @@ impl App {
             friends_busy: false,
             my_name: String::new(),
             their_code: String::new(),
+            their_name: String::new(),
+            found: None,
+            finding: false,
             installed: setup::is_installed(),
             screen: None,
             quality: Quality::High,
@@ -447,6 +514,8 @@ impl App {
             desk: Default::default(),
             #[cfg(feature = "dev")]
             board: Default::default(),
+            #[cfg(feature = "dev")]
+            crowd: Default::default(),
             progress: None,
             shelf: None,
             newer: HashMap::new(),
@@ -462,6 +531,10 @@ impl App {
             pad_moves: vec![],
             snap: None,
             snap_from: Pos2::ZERO,
+            studio: Studio::default(),
+            more: Default::default(),
+            #[cfg(feature = "dev")]
+            stock: Default::default(),
             typed_code: String::new(),
             shown_code: None,
             syncing: false,
@@ -479,7 +552,7 @@ impl App {
         });
         app.use_plugins(&cc.egui_ctx);
         if !app.saved.no_intro && !cfg!(feature = "shots") && extras::animations_wanted() {
-            app.intro = Some((0.0, 0));
+            app.intro = Some((-1.0, 0));
         }
         let version = env!("CARGO_PKG_VERSION");
         if app.saved.seen_version != version {
@@ -652,14 +725,27 @@ impl App {
     fn friends_news(&mut self, ctx: &Context, report: Report) {
         self.friends_busy = false;
         match report {
+            Report::Found(people) => {
+                (self.found, self.finding) = (Some(people), false);
+                return;
+            }
             Report::Joined { key, circle } => {
                 self.change(ctx, |s| s.friends_key = Some(key));
+                // Someone who said no before stays hidden. The page they turned it on from says the rest.
+                if self.saved.find != Some(false) && !circle.find {
+                    self.change(ctx, |s| s.find = Some(true));
+                    let _ = self.ask.send(findable(true, ""));
+                }
                 self.my_name = circle.name.clone();
                 self.circle = Some(circle);
                 self.trouble = None;
                 self.say(ctx, "Friends is on. Send your code to a friend.", GOOD);
             }
             Report::Fresh { circle, said } => {
+                // Chosen on another PC with the same account.
+                if circle.find && self.saved.find.is_none() {
+                    self.change(ctx, |s| s.find = Some(true));
+                }
                 let known = |id: u64| self.circle.as_ref().is_none_or(|c| c.requests.iter().any(|p| p.id == id));
                 let fresh = circle.requests.iter().find(|p| !known(p.id)).map(|p| p.name.clone());
                 if self.circle.as_ref().is_none_or(|c| c.name != circle.name) {
@@ -667,7 +753,7 @@ impl App {
                 }
                 self.circle = Some(circle);
                 self.trouble = None;
-                if let Some(text) = said {
+                if let Some(text) = said.filter(|t| !t.is_empty()) {
                     self.their_code.clear();
                     self.say(ctx, text, GOOD);
                 } else if let Some(name) = fresh {
@@ -940,7 +1026,8 @@ impl App {
                         b.loading = false;
                     }
                     self.news.retain(|_, n| n.is_some());
-                    self.free_busy = false;
+                    (self.free_busy, self.more.shots_busy, self.more.shop_busy) = (false, false, false);
+                    self.progress = None;
                     self.say(ctx, "Something went wrong inside GameDock. Please try that again.", BAD);
                 }
                 Msg::PickedGame(None) | Msg::PickedMod(_, None) => self.picking = false,
@@ -1022,6 +1109,21 @@ impl App {
                     ctx.copy_image(image);
                     self.say(ctx, "Copied. Paste it wherever you want to share it.", GOOD);
                 }
+                Msg::Shots(list) => (self.more.shots, self.more.shots_busy) = (Some(list), false),
+                Msg::PickedShots(dir) => {
+                    self.picking = false;
+                    if let Some(d) = dir.filter(|d| !self.saved.shot_dirs.contains(d)) {
+                        self.change(ctx, |s| s.shot_dirs.push(d));
+                        self.more.shots = None;
+                    }
+                }
+                Msg::CopiedShot(Some(image)) => {
+                    ctx.copy_image(image);
+                    self.say(ctx, "Copied. Paste it wherever you want to share it.", GOOD);
+                }
+                Msg::CopiedShot(None) => self.say(ctx, "That picture can't be read.", BAD),
+                Msg::Shop(result) => (self.more.shop, self.more.shop_busy) = (Some((now(), result)), false),
+                Msg::GotItem(item, result) => self.got_item(ctx, *item, result),
                 Msg::Finished(result) => {
                     self.busy = None;
                     self.newer_at = self.newer_at.min(ctx.input(|i| i.time) + 3.0);
@@ -1125,11 +1227,15 @@ impl App {
             return;
         }
         self.pictures.forget("web:");
+        self.pictures.forget("shot:");
         let from_news = matches!(self.view, View::Web(_)) && self.tab == Tab::News;
         self.browser = None;
         if !matches!(view, View::Web(_)) {
             self.web = None;
             self.downloading.clear();
+        }
+        if self.studio.playing() {
+            self.studio.back();
         }
         self.view = view;
         self.outside = None;
@@ -1179,7 +1285,7 @@ impl App {
     fn act(&mut self, ctx: &Context, act: Act) {
         if let Some(why) = App::feature_of(&act).and_then(|f| self.off(f)) {
             // Pages that load by themselves show the reason on the page.
-            if !matches!(act, Act::LoadFree | Act::LoadNews(_)) {
+            if !matches!(act, Act::LoadFree | Act::LoadNews(_) | Act::LoadShop | Act::FindShots) {
                 self.say(ctx, why, BAD);
             }
             return;
@@ -1303,7 +1409,10 @@ impl App {
                     Msg::Finished(done)
                 });
             }
+            Act::InGroup(..) | Act::KeepGroup { .. } | Act::DropGroup(_) | Act::Uninstall(_) | Act::FindShots | Act::PickShots | Act::DropShots(_) | Act::CopyShot(_)
+            | Act::ShotAsPhoto(_) | Act::ShowFile(_) | Act::LoadShop | Act::GetItem(_) | Act::Buy(..) | Act::DropItem(_) => self.more_act(ctx, act),
             Act::Close => {
+                self.pictures.forget("bigshot:");
                 self.dialog = None;
                 self.shown_code = None;
             }
@@ -1366,7 +1475,7 @@ impl App {
             Act::Intro(on) => {
                 self.change(ctx, |s| s.no_intro = !on);
                 if on {
-                    self.intro = Some((0.0, 0));
+                    self.intro = Some((-1.0, 0));
                 }
             }
             Act::Ask(d) => {
@@ -1388,6 +1497,13 @@ impl App {
                 if self.ask.send(ask).is_err() {
                     self.friends_busy = false;
                     self.say(ctx, "Friends stopped working. Close GameDock and open it again.", BAD);
+                }
+            }
+            Act::Findable(on) => {
+                self.dialog = None;
+                self.change(ctx, |s| s.find = Some(on));
+                if self.saved.friends_key.is_some() {
+                    self.act(ctx, Act::Friends(findable(on, if on { "People can find you by name." } else { "People can't find you any more." })));
                 }
             }
             Act::Surprise => {
@@ -1443,17 +1559,14 @@ impl App {
                 }
             }
             Act::GetFree(get) => {
-                let steam = winreg::RegKey::predef(winreg::enums::HKEY_CLASSES_ROOT).open_subkey("steam").is_ok();
-                let link = match get {
-                    Get::SteamInstall(app) if steam => format!("steam://install/{app}"),
-                    Get::SteamPage(app) if steam => format!("steam://store/{app}"),
-                    Get::SteamInstall(app) | Get::SteamPage(app) => return self.act(ctx, Act::Link(format!("https://store.steampowered.com/app/{app}/"))),
-                    Get::Page(url) => return self.act(ctx, Act::Link(url)),
-                    Get::Wait => return,
-                };
-                match open(&link, "", None) {
-                    Ok(()) => self.say(ctx, "Steam takes it from here.", GOOD),
-                    Err(e) => self.say(ctx, format!("Couldn't open Steam. {e}"), BAD),
+                let (Some(link), Some(page)) = (get.program(), get.page()) else { return };
+                let store = if matches!(get, Get::Epic(_)) { "Epic Games" } else { "Steam" };
+                // Windows only knows these links when the store's program is installed.
+                let known = link.split(':').next().is_some_and(|kind| winreg::RegKey::predef(winreg::enums::HKEY_CLASSES_ROOT).open_subkey(format!(r"{kind}\shell\open\command")).is_ok());
+                match open(if known { &link } else { &page }, "", None) {
+                    Ok(()) if known => self.say(ctx, format!("{store} opens it. That can take a moment."), GOOD),
+                    Ok(()) => self.say(ctx, format!("Opened {store}'s page in your browser. Sign in there to get it."), GOOD),
+                    Err(e) => self.say(ctx, format!("Couldn't open {store}. {e}"), BAD),
                 }
             }
             Act::Outside(go) => {
@@ -1745,6 +1858,10 @@ impl App {
         if shown(&Filter::Hidden) > 0 || self.filter == Filter::Hidden {
             pick(ui, icon::HIDE, "Hidden", Filter::Hidden);
         }
+        for g in &self.saved.groups {
+            pick(ui, icon::LIBRARY, &g.name, Filter::Group(g.name.clone()));
+        }
+        row(ui, icon::ADD, "New collection", false, Act::Ask(Dialog::Group { old: None, name: String::new(), games: vec![], sure: false }));
         let mine: Vec<&Plugin> = self.plugins.iter().filter(|p| p.has_script() && self.saved.plugins.contains(&p.id)).collect();
         if !mine.is_empty() {
             head(ui, "PLUGINS");
@@ -1757,8 +1874,14 @@ impl App {
         {
             row(ui, icon::OPEN, "Release this build", self.desk.open, Act::Release);
             row(ui, icon::BLOCK, "Switch features off", self.view == View::Switches, Act::Show(View::Switches));
+            row(ui, icon::SHOP, "Your store", self.view == View::Stock, Act::Show(View::Stock));
+            row(ui, icon::PERSON, "People's access", self.view == View::People, Act::Show(View::People));
         }
+        row(ui, icon::GAME, "Make a game", self.view == View::Maker, Act::Show(View::Maker));
+        row(ui, icon::SHOP, "GameDock store", self.view == View::Shop, Act::Show(View::Shop));
         row(ui, icon::GIFT, "Free games", self.view == View::Free, Act::Show(View::Free));
+        row(ui, icon::CAMERA, "Screenshots", self.view == View::Shots, Act::Show(View::Shots));
+        row(ui, icon::DRIVE, "Free up space", self.view == View::Space, Act::Show(View::Space));
         row(ui, icon::CHART, &format!("Your {}", today().0), self.view == View::Review, Act::Show(View::Review));
         row(ui, icon::DICE, "Surprise me", false, Act::Surprise);
         for (name, program, args) in &self.utilities {
@@ -1907,10 +2030,16 @@ impl App {
     }
 
     fn free_page(&mut self, ui: &mut Ui, acts: &mut Vec<Act>) {
-        if self.free.as_ref().is_none_or(|f| now() > f.0 + 30 * 60) && !self.free_busy {
+        // Something that failed is tried again soon.
+        let old = |f: &(u64, free::List)| now() > f.0 + if f.1.missing.is_empty() { 30 * 60 } else { 60 };
+        if self.free.as_ref().is_none_or(old) && !self.free_busy {
             acts.push(Act::LoadFree);
         }
-        let list = self.free.as_ref().map(|f| f.1.clone());
+        let mut list = self.free.as_ref().map(|f| f.1.clone());
+        if let Some(l) = &mut list {
+            // An offer can run out while this page is open.
+            l.now.retain(|f| f.when == 0 || f.when > now());
+        }
         ScrollArea::vertical().id_salt("free").auto_shrink(false).show(ui, |ui| {
             ui.set_max_width(ui.available_width() - 4.0);
             ui.label(RichText::new("Free games").font(title(26.0)));
@@ -1926,9 +2055,17 @@ impl App {
             for m in &list.missing {
                 note(ui, icon::WARNING, BAD, m);
             }
-            if !list.missing.is_empty() && button(ui, icon::REFRESH, "Try again", Kind::Plain).clicked() {
-                acts.push(Act::LoadFree);
+            if list.missing.is_empty() && list.now.is_empty() && list.soon.is_empty() && list.always.is_empty() {
+                note(ui, icon::GIFT, accent_color(), "The stores aren't giving anything away right now. Look again later.");
             }
+            ui.horizontal(|ui| {
+                if self.free_busy {
+                    ui.add(Spinner::new().size(20.0).color(accent_color()));
+                    ui.label(RichText::new("Looking for free games").color(dim_color()));
+                } else if button(ui, icon::REFRESH, if list.missing.is_empty() { "Look again" } else { "Try again" }, Kind::Plain).clicked() {
+                    acts.push(Act::LoadFree);
+                }
+            });
             for (head, about, games) in [
                 ("Free right now", "Normally these cost money. Get them in time and they're yours to keep.", &list.now),
                 ("Coming up", "Free soon.", &list.soon),
@@ -1999,8 +2136,12 @@ impl App {
             }
             (None, Get::Wait) => {}
             (None, get) => {
+                child.spacing_mut().item_spacing.x = 6.0;
                 if button(&mut child, icon::GIFT, "Get it free", Kind::Primary).clicked() {
                     acts.push(Act::GetFree(get.clone()));
+                }
+                if let Some(page) = get.page() && button(&mut child, icon::SHOW, "", Kind::Plain).on_hover_text("Look at its store page here in GameDock").clicked() {
+                    acts.push(Act::Link(page));
                 }
             }
         }
@@ -2248,6 +2389,39 @@ impl App {
                     }
                 });
             }
+            ui.add_space(12.0);
+            ui.label(RichText::new("Privacy").font(title(20.0)));
+            let on = self.saved.friends_key.is_some();
+            let seen = self.circle.as_ref().map_or(on && self.saved.find == Some(true), |c| c.find);
+            let about = match (on, seen) {
+                (false, _) => "Nobody can find you while Friends is off.",
+                (true, true) => "Anyone on GameDock can look you up and send you a friend request. They see your GameDock name and nothing else.",
+                (true, false) => "You don't show up when people search. They can only add you with your code.",
+            };
+            line(ui, "Let people find me", about, &mut |ui| {
+                if !on {
+                    if button(ui, icon::FRIENDS, "Set up", Kind::Plain).clicked() {
+                        acts.push(Act::Show(View::Friends));
+                    }
+                } else if ui.add_enabled_ui(!self.friends_busy, |ui| switch(ui, seen, "Let people find me")).inner {
+                    acts.push(Act::Findable(!seen));
+                }
+            });
+            if let Some(c) = &self.circle {
+                line(ui, "Show when I'm online", "Your friends see that GameDock is open and which game you're playing. Games you hide in your library are never shown.", &mut |ui| {
+                    if ui.add_enabled_ui(!self.friends_busy, |ui| switch(ui, !c.hidden, "Show when I'm online")).inner {
+                        let said = if c.hidden { "Friends can see you again." } else { "Friends now see you as offline." };
+                        acts.push(Act::Friends(Ask::Do { path: "hide", body: serde_json::json!({ "on": !c.hidden }), said: said.into() }));
+                    }
+                });
+            }
+            line(ui, "Friends", if on { "On. You can delete your name, code and friends list there at any time." } else { "Off. Nothing about you is shared." }, &mut |ui| {
+                if button(ui, icon::FRIENDS, "Open", Kind::Plain).clicked() {
+                    acts.push(Act::Show(View::Friends));
+                }
+            });
+            ui.add_space(12.0);
+            ui.label(RichText::new("General").font(title(20.0)));
             line(ui, "Patch notes", "See what changed in each version.", &mut |ui| {
                 if button(ui, icon::NEWS, "Read", Kind::Plain).clicked() {
                     acts.push(Act::Show(View::Notes));
@@ -2256,12 +2430,6 @@ impl App {
             line(ui, "Your library", "Looks through every store again for new or removed games.", &mut |ui| {
                 if button(ui, icon::REFRESH, "Rescan", Kind::Plain).clicked() {
                     acts.push(Act::Rescan);
-                }
-            });
-            let friends = if self.saved.friends_key.is_some() { "On. Friends can see when you're here and what you play." } else { "Off. Nothing about you is shared." };
-            line(ui, "Friends", friends, &mut |ui| {
-                if button(ui, icon::FRIENDS, "Open", Kind::Plain).clicked() {
-                    acts.push(Act::Show(View::Friends));
                 }
             });
             line(ui, "Block ads", "Removes most ads from the sites that open inside GameDock, but not from Nexus Mods, which halves your download speed without them. Turn it off if a site doesn't work, or to support it.", &mut |ui| {
@@ -2309,6 +2477,7 @@ impl App {
             Filter::Store(s) => !hidden && g.store == *s,
             Filter::Modded => !hidden && self.saved.mods.iter().any(|m| m.game_id == g.id),
             Filter::Unplayed => !hidden && g.last_played == 0,
+            Filter::Group(n) => !hidden && self.saved.groups.iter().any(|c| c.name == *n && c.games.contains(&g.id)),
         }
     }
 
@@ -2332,6 +2501,7 @@ impl App {
                     _ if self.filter == Filter::Hidden => "Nothing is hidden.",
                     _ if self.filter == Filter::Modded => "No game has mods from GameDock yet. Open a game to browse its mods.",
                     _ if self.filter == Filter::Unplayed => "You've played everything here.",
+                    _ if matches!(self.filter, Filter::Group(_)) => "This collection is empty. Press Change to put games in it.",
                     _ => "No games found. Install one from a store, or press Add game to pick one yourself.",
                 };
                 ui.add_space(80.0);
@@ -2371,13 +2541,18 @@ impl App {
                 Filter::Hidden => "Hidden",
                 Filter::Modded => "Modded games",
                 Filter::Unplayed => "Not played yet",
-                Filter::Store(s) => s,
+                Filter::Store(s) | Filter::Group(s) => s,
             };
             ui.label(RichText::new(name).font(bold(16.0)));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(4.0);
                 if button(ui, icon::REFRESH, "", Kind::Plain).on_hover_text("Look for newly installed games").clicked() {
                     acts.push(Act::Rescan);
+                }
+                if let Some(g) = self.saved.groups.iter().find(|g| self.filter == Filter::Group(g.name.clone())) {
+                    if button(ui, icon::EDIT, "Change", Kind::Plain).on_hover_text("Its name and the games in it").clicked() {
+                        acts.push(Act::Ask(Dialog::Group { old: Some(g.name.clone()), name: g.name.clone(), games: g.games.clone(), sure: false }));
+                    }
                 }
                 if button(ui, icon::ADD, "Add game", Kind::Plain).clicked() {
                     acts.push(Act::AddGame);
@@ -2557,6 +2732,9 @@ impl App {
             if button(ui, if fav { icon::STAR_ON } else { icon::STAR }, "", Kind::Plain).on_hover_text(hint).clicked() {
                 acts.push(Act::Favorite(g.id.clone()));
             }
+            if button(ui, icon::LIBRARY, "", Kind::Plain).on_hover_text("Put it in a collection").clicked() {
+                acts.push(Act::Ask(Dialog::Groups { game: g.id.clone(), name: String::new() }));
+            }
             let hidden = self.saved.hidden.contains(&g.id);
             let hint = if hidden { "Show in library" } else { "Hide from library" };
             if button(ui, if hidden { icon::SHOW } else { icon::HIDE }, "", Kind::Plain).on_hover_text(hint).clicked() {
@@ -2587,7 +2765,7 @@ impl App {
             ui.horizontal(|ui| {
                 let newer = mine.iter().filter(|m| self.newer.contains_key(&m.id)).count();
                 let count = if newer > 0 { format!("Installed ({})  ·  {}", mine.len(), plural(newer, "update")) } else { format!("Installed ({})", mine.len()) };
-                if let Some(t) = choice(ui, self.tab, &[(Tab::Browse, "Browse mods"), (Tab::Installed, &count), (Tab::News, "News and leaks"), (Tab::Graphics, "Graphics"), (Tab::Saves, "Saves")]) {
+                if let Some(t) = choice(ui, self.tab, &[(Tab::Browse, "Browse mods"), (Tab::Installed, &count), (Tab::News, "News and leaks"), (Tab::Graphics, "Graphics"), (Tab::Saves, "Saves"), (Tab::Shots, "Screenshots")]) {
                     acts.push(Act::Tab(t));
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2601,6 +2779,7 @@ impl App {
             match self.tab {
                 Tab::Installed => self.installed(ui, &mine, acts),
                 Tab::Saves => self.saves_tab(ui, &g, acts),
+                Tab::Shots => if !self.off_note(ui, "shots") { self.shot_grid(ui, Some(&g.id), acts) },
                 Tab::Browse => match profile.blocked {
                     Some(why) => note(ui, icon::SHIELD, accent_color(), why),
                     None => self.browse(ui, &profile, acts),
@@ -3313,6 +3492,7 @@ impl App {
                     ]);
                 }
             }
+            self.find_people(ui, acts);
             let online = c.friends.iter().filter(|p| p.online).count();
             head(ui, if c.friends.is_empty() { "Your friends".into() } else { format!("Your friends ({online} of {} online)", c.friends.len()) });
             if c.friends.is_empty() {
@@ -3372,7 +3552,7 @@ impl App {
             return note(ui, icon::CLOCK, accent_color(), "Friends isn't switched on yet. It's coming in an update.");
         }
         ui.horizontal(|ui| {
-            let resp = look::field(ui, icon::PERSON, "my-name", &mut self.my_name, "Pick a name friends will see", 300.0, 24);
+            let resp = look::field(ui, icon::PERSON, "my-name", &mut self.my_name, "Pick a name people will see", 300.0, 24);
             ui.add_space(8.0);
             let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             let ready = !self.my_name.trim().is_empty() && !self.friends_busy;
@@ -3581,7 +3761,21 @@ impl App {
             return;
         }
         let shown = match &self.dialog {
-            None | Some(Dialog::Surprise(_) | Dialog::Edit(_) | Dialog::Account) => return,
+            None | Some(Dialog::Surprise(_) | Dialog::Edit(_) | Dialog::Account | Dialog::Findable | Dialog::Groups { .. } | Dialog::Group { .. } | Dialog::Shot { .. }) => return,
+            Some(Dialog::DropItem { id, name }) => modal("drop-item").show(ctx, |ui| {
+                ui.set_width(420.0);
+                ui.label(RichText::new(format!("Take {name} off this PC?")).font(title(21.0)));
+                ui.add(Label::new("This deletes the game's own folder, with any saves it keeps in there. You can get the game again from the store, but not those saves.").wrap());
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if button(ui, icon::DELETE, "Delete it", Kind::Danger).clicked() {
+                        acts.push(Act::DropItem(id.clone()));
+                    }
+                    if button(ui, "", "Keep it", Kind::Plain).clicked() {
+                        acts.push(Act::Close);
+                    }
+                });
+            }),
             Some(Dialog::WhatsNew) => modal("new").show(ctx, |ui| {
                 ui.set_width(480.0);
                 let notes = patch_notes();
@@ -3813,7 +4007,11 @@ impl App {
         // Esc in a search box should only leave the box. egui has already cleared the focus by now.
         let typing = std::mem::replace(&mut self.typing, ctx.text_edit_focused());
         if !typing && ctx.input(|i| i.key_pressed(Key::Escape)) && self.view != View::Library {
-            acts.push(Act::Show(View::Library));
+            if self.view == View::Maker && self.studio.inside() {
+                self.studio.back();
+            } else {
+                acts.push(Act::Show(View::Library));
+            }
         }
         if ctx.input(|i| i.key_pressed(Key::F5)) {
             acts.push(Act::Rescan);
@@ -3840,6 +4038,11 @@ use eframe::egui::Order as Order2;
 
 impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &Context, input: &mut RawInput) {
+        #[cfg(feature = "shots")]
+        if let Some(events) = self.shots.mouse.pop_front() {
+            input.events.extend(events);
+            ctx.request_repaint();
+        }
         self.feed_pad(ctx, input);
     }
 
@@ -3848,9 +4051,9 @@ impl eframe::App for App {
         self.receive(&ctx);
         let mut acts = Vec::new();
         self.keys_and_drops(&ctx, &mut acts);
-        // People leave GameDock open for days. Developer builds are on this PC, so looking costs next to nothing.
+        // People leave GameDock open for days. Developer builds come more often, so GameDock Dev looks more often.
         let time = ctx.input(|i| i.time);
-        if time - self.looked > if cfg!(feature = "dev") { 30.0 } else { 3.0 * 3600.0 } && self.busy.is_none() {
+        if time - self.looked > if cfg!(feature = "dev") { 120.0 } else { 3.0 * 3600.0 } && self.busy.is_none() {
             self.looked = time;
             self.check_update(&ctx, false);
         }
@@ -3881,8 +4084,16 @@ impl eframe::App for App {
             View::Notes => self.notes_page(ui, &mut acts),
             View::Free => self.free_page(ui, &mut acts),
             View::Review => self.review_page(ui, &mut acts),
+            View::Maker => self.maker_page(ui),
+            View::Shots => self.shots_page(ui, &mut acts),
+            View::Space => self.space_page(ui, &mut acts),
+            View::Shop => self.shop_page(ui, &mut acts),
+            #[cfg(feature = "dev")]
+            View::Stock => self.stock.show(ui, &self.net, &self.data, &mut acts),
             #[cfg(feature = "dev")]
             View::Switches => self.board.show(ui, &self.net, &mut acts),
+            #[cfg(feature = "dev")]
+            View::People => self.crowd.show(ui, &self.net, self.saved.friends_key.as_deref(), &self.data, &mut acts),
             View::Plugins => self.plugins_page(ui, &mut acts),
             View::Plugin(id) => self.plugin_page(ui, &id, &mut acts),
             View::Web(game) => self.web_page(ui, game, &mut acts),
@@ -3900,10 +4111,14 @@ impl eframe::App for App {
         }
         self.dialogs(&ctx, &mut acts);
         self.account_dialog(&ctx, &mut acts);
+        self.findable_dialog(&ctx, &mut acts);
         #[cfg(feature = "dev")]
         self.desk.show(&ctx, &self.data, self.update.is_some());
         self.surprise_dialog(&ctx, &mut acts);
         self.edit_dialog(&ctx, &mut acts);
+        self.groups_dialog(&ctx, &mut acts);
+        self.group_dialog(&ctx, &mut acts);
+        self.shot_dialog(&ctx, &mut acts);
         self.toast(&ctx);
         self.place_web(&ctx, frame);
         self.pad_acts(&mut acts);
@@ -3919,12 +4134,15 @@ impl eframe::App for App {
     }
 }
 
-const SHARED: &str = "Only friends you've accepted see when GameDock is open and which game you're playing. Your name is also shown to people you send a request to, and to anyone who enters your code. Games you hide in your library are never shown. Nothing is sent while friends is off.";
+const SHARED: &str = "Only friends you've accepted see when GameDock is open and which game you're playing. Your name is also shown to people you send a request to, to anyone who enters your code, and to people who search for it. You can switch being found off in Settings under Privacy. Games you hide in your library are never shown. Nothing is sent while friends is off.";
 
 type Act2 = fn(&Person) -> Act;
 
 fn ask_for(path: &'static str, p: &Person, said: String) -> Ask {
     Ask::Do { path, body: serde_json::json!({ "id": p.id }), said }
+}
+fn findable(on: bool, said: &str) -> Ask {
+    Ask::Do { path: "findable", body: serde_json::json!({ "on": on }), said: said.into() }
 }
 fn send(path: &'static str, p: &Person, said: String) -> Act {
     Act::Friends(ask_for(path, p, said))
@@ -4067,13 +4285,15 @@ mod shots {
         started: Option<f64>,
         asked: bool,
         saved: Arc<Mutex<bool>>,
+        /// Mouse events, one list per frame.
+        pub mouse: std::collections::VecDeque<Vec<Event>>,
     }
     impl Script {
         /// GAMEDOCK_SHOTS = "command|argument|picture.png|seconds" separated by ";"
         pub fn from_env() -> Script {
             let text = std::env::var("GAMEDOCK_SHOTS").unwrap_or_default();
             let steps = text.split(';').filter(|s| !s.is_empty()).map(|s| s.split('|').map(str::to_string).collect()).rev().collect();
-            Script { steps, started: None, asked: false, saved: Default::default() }
+            Script { steps, started: None, asked: false, saved: Default::default(), mouse: Default::default() }
         }
     }
     impl App {
@@ -4115,9 +4335,14 @@ mod shots {
                             self.dialog = Some(Dialog::Edit(e));
                             self.act(ctx, Act::SaveEdit);
                         }
-                        Some(Dialog::WhatsNew) => {}
+                        Some(Dialog::WhatsNew | Dialog::Groups { .. } | Dialog::Shot { .. }) => {}
+                        Some(Dialog::DropItem { id, .. }) => self.act(ctx, Act::DropItem(id)),
+                        Some(Dialog::Group { old, name, games, .. }) => {
+                            self.act(ctx, Act::KeepGroup { old, name, games, stay: false });
+                        }
                         Some(Dialog::Restore { game, file, .. }) => self.act(ctx, Act::Restore(game, file)),
                         Some(Dialog::Account) => {}
+                        Some(Dialog::Findable) => self.act(ctx, Act::Findable(true)),
                         Some(Dialog::DropAccount) => self.act(ctx, Act::DropAccount),
                         Some(Dialog::DropSave { game, file, .. }) => self.act(ctx, Act::DropSave(game, file)),
                         None => eprintln!("no dialog to accept"),
@@ -4140,7 +4365,7 @@ mod shots {
                     "friends" => self.act(ctx, Act::Show(View::Friends)),
                     "system" => self.act(ctx, Act::Show(View::System)),
                     "tab" => {
-                        let tab = match arg.as_str() { "news" => Tab::News, "saves" => Tab::Saves, "installed" => Tab::Installed, _ => Tab::Graphics };
+                        let tab = match arg.as_str() { "news" => Tab::News, "saves" => Tab::Saves, "installed" => Tab::Installed, "shots" => Tab::Shots, _ => Tab::Graphics };
                         self.act(ctx, Act::Tab(tab));
                     }
                     "enter" => self.act(ctx, Act::Enter(Some(arg).filter(|a| !a.is_empty()))),
@@ -4159,8 +4384,53 @@ mod shots {
                         self.act(ctx, Act::Grab(id, m));
                     }
                     "review" => self.act(ctx, Act::Show(View::Review)),
+                    "maker" => self.act(ctx, Act::Show(View::Maker)),
+                    "screens" => self.act(ctx, Act::Show(View::Shots)),
+                    "space" => self.act(ctx, Act::Show(View::Space)),
+                    "shop" => self.act(ctx, Act::Show(View::Shop)),
+                    #[cfg(feature = "dev")]
+                    "stock" => self.act(ctx, Act::Show(View::Stock)),
+                    #[cfg(feature = "dev")]
+                    "stock-do" => self.stock.test(ctx, &self.net, &self.data, &arg),
+                    // "Horror,steam:10,steam:20", or nothing for the window to make one in.
+                    "group" => {
+                        let mut all = arg.split(',').map(str::to_string);
+                        let name = all.next().unwrap_or_default();
+                        self.dialog = Some(Dialog::Group { old: None, name, games: all.collect(), sure: false });
+                    }
+                    "groups" => self.dialog = Some(Dialog::Groups { game: arg, name: String::new() }),
+                    "group-filter" => self.act(ctx, Act::Filter(Filter::Group(arg))),
+                    "shot" => {
+                        let s = self.more.shots.as_ref().unwrap()[arg.parse::<usize>().unwrap()].clone();
+                        self.dialog = Some(Dialog::Shot { file: s.file, game: None });
+                    }
+                    "get" | "drop-item" => {
+                        let list = self.more.shop.as_ref().unwrap().1.as_ref().unwrap();
+                        let i = list.iter().find(|i| i.name == arg).unwrap().clone();
+                        self.act(ctx, if step[0] == "get" { Act::GetItem(Box::new(i)) } else { Act::Ask(Dialog::DropItem { id: i.id, name: i.name }) });
+                    }
+                    // "left,100,100,300,100" presses at the first spot and lets go at the last.
+                    "mouse" => {
+                        let (which, spots) = arg.split_once(',').unwrap();
+                        let button = if which == "right" { PointerButton::Secondary } else { PointerButton::Primary };
+                        let n: Vec<f32> = spots.split(',').map(|n| n.parse().unwrap()).collect();
+                        let spots: Vec<Pos2> = n.chunks(2).map(|c| pos2(c[0], c[1])).collect();
+                        let press = |pos, pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+                        self.shots.mouse.push_back(vec![Event::PointerMoved(spots[0])]);
+                        self.shots.mouse.push_back(vec![press(spots[0], true)]);
+                        self.shots.mouse.extend(spots.iter().map(|p| vec![Event::PointerMoved(*p)]));
+                        self.shots.mouse.push_back(vec![press(*spots.last().unwrap(), false)]);
+                        self.shots.mouse.push_back(vec![]);
+                    }
+                    "findable" => self.dialog = Some(Dialog::Findable),
+                    #[cfg(feature = "dev")]
+                    "people" => self.act(ctx, Act::Show(View::People)),
+                    "studio" => {
+                        let data = self.data.clone();
+                        self.studio.test(&arg, &data);
+                    }
                     "picture" => self.snap = Some((0, vec2(900.0, 560.0))),
-                    "intro" => self.intro = Some((0.0, 0)),
+                    "intro" => self.intro = Some((-1.0, 0)),
                     "backup" => if let View::Game(id) = self.view.clone() { self.act(ctx, Act::BackUp(id)) },
                     "restore" => {
                         let View::Game(id) = self.view.clone() else { return };

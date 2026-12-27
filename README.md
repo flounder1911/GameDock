@@ -30,6 +30,10 @@ After that, GameDock updates itself. When a new version is out, an **Update** bu
 - **Shows your year in games**, counted on your own PC.
 - **Lists free games** that Epic and Steam are giving away, and popular free-to-play games.
 - **Blocks most ads** on the sites that open inside it, except on Nexus Mods. You can switch that off in Settings.
+- **Lets you make your own games.** Draw jump-and-run or explore levels, play them right there, and send them to friends as a code.
+- **Has a store of its own**, with games you get in one click. Games that cost money are sold on their own site, so GameDock never sees a payment.
+- **Keeps your collections and screenshots.** Group games however you like, and see the screenshots from all your games in one place.
+- **Helps you free up space.** See your biggest games and the ones you haven't played in a long time.
 - **Picks a game for you** when you can't decide.
 - **Installs mods with one click.** Minecraft mods from Modrinth are downloaded and installed with everything they need. Other sites open inside GameDock: press the site's own download button and GameDock does the rest.
 - **Installs mods you already downloaded** (.zip, .7z, .rar, .scs, .jar) and removes them again, putting back any file they replaced.
@@ -50,7 +54,8 @@ No check catches everything. Only install mods you trust.
 - Nexus Mods needs a free account and asks you to sign in on its own page inside GameDock. GameDock never sees your password. You can sign out again under Settings.
 - The sites inside GameDock use Microsoft Edge WebView2, which comes with Windows 11.
 - When you open a game's page, its name may be sent to Nexus Mods to look for mods. Nothing else is shared unless you turn on friends.
-- Friends is off until you turn it on. Then the friends server keeps your chosen name, your code, your friends list and the game you're playing now. Only friends you accept see when you're online and what you play. Your name also shows to people you send a request to and to anyone who enters your code. To limit abuse, a scrambled form of your internet address is kept for about a day when you join. "Turn off friends" deletes your name, code and friends list. The server's code is in the `server` folder. It runs on Cloudflare, with its request log turned off.
+- When you start using Friends, others can find you by your GameDock name, and GameDock tells you so first. They see your name and nothing else. Switch it off in Settings under Privacy, and you can only be added with your code.
+- Friends is off until you turn it on. Then the friends server keeps your chosen name, your code, your friends list and the game you're playing now. Only friends you accept see when you're online and what you play. Your name also shows to people you send a request to, to anyone who enters your code, and to people who search for it unless you switched that off. To limit abuse, a scrambled form of your internet address is kept for about a day when you join. "Turn off friends" deletes your name, code and friends list. The server's code is in the `server` folder. It runs on Cloudflare, with its request log turned off.
 - When you add a game by hand, its name is looked up in Steam's public search to find the right artwork.
 - Opening a game's page also looks up that game's name on Thunderstore and GameBanana, to see whether they have mods for it.
 - Opening a game's news asks Steam for that game's updates. Leaks come from the public feeds of seven news sites, which aren't told which games you have.
@@ -65,6 +70,12 @@ No check catches everything. Only install mods you trust.
 Raise `version` near the top of `Cargo.toml` (for example 0.2.0 to 0.2.1) and upload it to `main` along with your changes, or after them. GitHub then tests, builds and publishes the new version, and the upload's message becomes the "What's new" text in the app. If a test fails, nothing is published.
 
 People who already have GameDock are offered the new version straight away. It becomes the main download on GitHub about a day later, by itself. To hold a version back, delete its release before then.
+
+## Work on it together
+
+Upload changes to the `dev` branch. GitHub tests and builds them, and everyone with GameDock Dev is offered the new build within a few minutes. Nobody else is. When the build is good, press **Release this build** in GameDock Dev to send it to everyone. That needs a version number in `Cargo.toml` that isn't out yet, with its own notes in `CHANGELOG.md`.
+
+If the button says GitHub has newer changes, bring `main` into `dev` first.
 
 ## Build it
 

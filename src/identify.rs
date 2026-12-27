@@ -175,7 +175,7 @@ pub fn is_shared(dir: &Path) -> bool {
 }
 
 /// Stops after `left` files, so a strange folder can't keep it busy forever.
-fn folder_size(dir: &Path, left: &mut u32) -> u64 {
+pub fn folder_size(dir: &Path, left: &mut u32) -> u64 {
     let mut total = 0;
     for e in fs::read_dir(dir).into_iter().flatten().flatten() {
         if *left == 0 {

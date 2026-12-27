@@ -110,6 +110,24 @@ fn read(slot: u32) -> Option<XINPUT_GAMEPAD> {
     }
 }
 
+/// What the first controller holds right now, for playing a game inside GameDock.
+pub fn held() -> Option<crate::maker::Moves> {
+    let p = (0..4).find_map(read)?;
+    let on = |f: u16| p.wButtons & f != 0;
+    let way = |stick: i16, less: u16, more: u16| match (on(less), on(more)) {
+        (true, false) => -1.0,
+        (false, true) => 1.0,
+        _ if stick.unsigned_abs() > 9_000 => stick as f32 / 32_768.0,
+        _ => 0.0,
+    };
+    Some(crate::maker::Moves {
+        x: way(p.sThumbLX, XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_RIGHT),
+        // A stick counts up as more, the screen counts down as more.
+        y: -way(p.sThumbLY, XINPUT_GAMEPAD_DPAD_DOWN, XINPUT_GAMEPAD_DPAD_UP),
+        jump: on(XINPUT_GAMEPAD_A),
+    })
+}
+
 fn watch(send: Sender<Press>, scroll: Arc<AtomicI32>, connected: Arc<AtomicBool>, awake: Arc<AtomicBool>, wake: impl Fn()) {
     let mut held = Held::default();
     let mut slot = None;

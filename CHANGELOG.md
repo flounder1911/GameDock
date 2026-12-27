@@ -2,6 +2,18 @@
 
 GameDock shows these under Settings, and once after each update. Newest first.
 
+## 0.9.0
+- Make your own games inside GameDock: draw levels with coins, enemies, keys and springs, and play them right away. Press Make a game on the left.
+- Send a game to a friend as a code. They paste it in GameDock and play it.
+- Find people on GameDock by name and send them a friend request. GameDock asks you first, and you can switch being found off in Settings under Privacy.
+- New pieces for your games: moving platforms, lifts and a boss to beat. There are three new worlds, hats for your player and a time limit if you want one.
+- GameDock store: games picked by the maker of GameDock. Get free ones with one click, or buy the others on their own site.
+- Your own collections: group your games however you like, such as Horror or With friends.
+- All your screenshots in one place and on each game's page. Copy one, or use it as your background.
+- Free up space: see your biggest games and the ones you haven't played in a long time, and uninstall them.
+- A new startup animation that runs smoothly.
+- Free games: Get it free now opens Epic's own launcher, where you're already signed in. When one store doesn't answer, you still see the others.
+
 ## 0.8.2
 - Open any website inside GameDock, not just the ones on its list. Type an address or search at the top of the page, or press Other websites on a game's page.
 - Install mods from any site. For sites GameDock doesn't know, it scans the file and shows you what's in it first.
