@@ -2,6 +2,9 @@
 
 GameDock shows these under Settings, and once after each update. Newest first.
 
+## 0.8.3
+- More than one person can work on GameDock now. Nothing changes in the app itself.
+
 ## 0.8.2
 - Open any website inside GameDock, not just the ones on its list. Type an address or search at the top of the page, or press Other websites on a game's page.
 - Install mods from any site. For sites GameDock doesn't know, it scans the file and shows you what's in it first.

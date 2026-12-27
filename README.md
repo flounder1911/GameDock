@@ -66,6 +66,12 @@ Raise `version` near the top of `Cargo.toml` (for example 0.2.0 to 0.2.1) and up
 
 People who already have GameDock are offered the new version straight away. It becomes the main download on GitHub about a day later, by itself. To hold a version back, delete its release before then.
 
+## Work on it together
+
+Upload changes to the `dev` branch. GitHub tests and builds them, and everyone with GameDock Dev is offered the new build within a few minutes. Nobody else is. When the build is good, press **Release this build** in GameDock Dev to send it to everyone. That needs a version number in `Cargo.toml` that isn't out yet, with its own notes in `CHANGELOG.md`.
+
+If the button says GitHub has newer changes, bring `main` into `dev` first.
+
 ## Build it
 
 Install [Rust](https://rustup.rs), then run:
