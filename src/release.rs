@@ -545,40 +545,29 @@ impl Board {
     }
 }
 
-const SWITCH_FILE: &str = "/contents/switches.json";
-
-/// The list as GitHub has it now, and the file's id, which is needed to change it.
-fn read_switches(net: &ureq::Agent, api: &str, key: Option<&str>) -> Result<(Switches, Option<String>), String> {
-    let (status, v) = ask(net, key, &format!("{api}{SWITCH_FILE}?ref=switches"), None)?;
+/// A small list on GitHub and the file's id, which is needed to change it. None when there is none yet.
+fn read_list(net: &ureq::Agent, api: &str, key: Option<&str>, file: &str) -> Result<Option<(String, Option<String>)>, String> {
+    let (status, v) = ask(net, key, &format!("{api}/contents/{file}?ref=switches"), None)?;
     match status {
         200 => {
-            let text = v["content"].as_str().and_then(from_base64).and_then(|b| String::from_utf8(b).ok());
-            let list = text.as_deref().and_then(Switches::parse).ok_or("The list on GitHub can't be read. Ask Claude to look at it.")?;
-            Ok((list, v["sha"].as_str().map(str::to_string)))
+            let text = v["content"].as_str().and_then(from_base64).and_then(|b| String::from_utf8(b).ok()).ok_or(UNREADABLE)?;
+            Ok(Some((text, v["sha"].as_str().map(str::to_string))))
         }
-        404 => Ok(Default::default()),
+        404 => Ok(None),
         s => Err(refused(s, &v).replace(" Nothing was released.", "")),
     }
 }
 
-/// Switches one feature on or off for everyone. The list has a branch of its own, so this never
-/// starts a release or gets in the way of one.
-fn set_switch(net: &ureq::Agent, api: &str, key: &str, id: &str, name: &str, on: bool, note: &str) -> Result<Switches, String> {
+const UNREADABLE: &str = "The list on GitHub can't be read. Ask Claude to look at it.";
+
+/// Puts a list on GitHub. The lists have a branch of their own, so this never starts a release or
+/// gets in the way of one.
+fn keep_list(net: &ureq::Agent, api: &str, key: &str, file: &str, text: &str, id: Option<String>, message: &str) -> Result<(), String> {
     let get = |path: &str| ask(net, Some(key), &format!("{api}{path}"), None);
     let send = |method: &str, path: &str, v: Value| -> Result<Value, String> {
         let (status, v) = ask(net, Some(key), &format!("{api}{path}"), Some((method, v)))?;
         if (200..300).contains(&status) { Ok(v) } else { Err(refused(status, &v).replace("released", "changed")) }
     };
-    let (mut list, file) = read_switches(net, api, Some(key))?;
-    if on {
-        list.off.remove(id);
-    } else {
-        // Up to what people have, not what is still being worked on here: that is where the fix goes.
-        let (status, v) = get("/releases?per_page=20")?;
-        let newest = v.as_array().into_iter().flatten().filter_map(|r| r["tag_name"].as_str()).map(|t| t.trim_start_matches('v')).max_by_key(|t| updater::numbers(t));
-        let up_to = newest.filter(|t| status == 200 && updater::numbers(t).is_some()).ok_or("Couldn't find out which version is out now. Try again.")?.to_string();
-        list.off.insert(id.into(), Off { up_to, note: note.into() });
-    }
     if get("/git/ref/heads/switches")?.0 == 404 {
         let (_, main) = get("/git/ref/heads/main")?;
         let sha = main["object"]["sha"].as_str().ok_or("GitHub sent an answer I couldn't read. Nothing was changed.")?;
@@ -586,40 +575,224 @@ fn set_switch(net: &ureq::Agent, api: &str, key: &str, id: &str, name: &str, on:
     }
     let (_, repo) = get("")?;
     let me = person(net, api, key, &repo["owner"]);
-    let text = serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?;
-    let mut body = json!({ "message": format!("Switch {} {name}", if on { "on" } else { "off" }), "content": to_base64(text.as_bytes()), "branch": "switches", "author": me, "committer": me });
-    if let Some(sha) = file {
+    let mut body = json!({ "message": message, "content": to_base64(text.as_bytes()), "branch": "switches", "author": me, "committer": me });
+    if let Some(sha) = id {
         body["sha"] = json!(sha);
     }
-    send("PUT", SWITCH_FILE, body)?;
+    send("PUT", &format!("/contents/{file}"), body).map(|_| ())
+}
+
+fn read_switches(net: &ureq::Agent, api: &str, key: Option<&str>) -> Result<(Switches, Option<String>), String> {
+    match read_list(net, api, key, "switches.json")? {
+        Some((text, id)) => Ok((Switches::parse(&text).ok_or(UNREADABLE)?, id)),
+        None => Ok(Default::default()),
+    }
+}
+
+/// Switches one feature on or off for everyone.
+fn set_switch(net: &ureq::Agent, api: &str, key: &str, id: &str, name: &str, on: bool, note: &str) -> Result<Switches, String> {
+    let (mut list, file) = read_switches(net, api, Some(key))?;
+    if on {
+        list.off.remove(id);
+    } else {
+        // Up to what people have, not what is still being worked on here: that is where the fix goes.
+        let (status, v) = ask(net, Some(key), &format!("{api}/releases?per_page=20"), None)?;
+        let newest = v.as_array().into_iter().flatten().filter_map(|r| r["tag_name"].as_str()).map(|t| t.trim_start_matches('v')).max_by_key(|t| updater::numbers(t));
+        let up_to = newest.filter(|t| status == 200 && updater::numbers(t).is_some()).ok_or("Couldn't find out which version is out now. Try again.")?.to_string();
+        list.off.insert(id.into(), Off { up_to, note: note.into() });
+    }
+    let text = serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?;
+    keep_list(net, api, key, "switches.json", &text, file, &format!("Switch {} {name}", if on { "on" } else { "off" }))?;
     Ok(list)
 }
 
-const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+// ---------------------------------------------------------------- taking someone's access away
 
-fn to_base64(bytes: &[u8]) -> String {
-    let mut out = String::new();
-    for c in bytes.chunks(3) {
-        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
-        for i in 0..4 {
-            out.push(if i <= c.len() { LETTERS[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+type Ids = std::collections::BTreeSet<u64>;
+
+/// The people without access. The friends server reads the same file. It is public, so it holds
+/// numbers and no names.
+fn read_revoked(net: &ureq::Agent, api: &str, key: Option<&str>) -> Result<(Ids, Option<String>), String> {
+    match read_list(net, api, key, "revoked.json")? {
+        Some((text, id)) => {
+            let v: Value = serde_json::from_str(&text).map_err(|_| UNREADABLE)?;
+            Ok((v["ids"].as_array().ok_or(UNREADABLE)?.iter().filter_map(Value::as_u64).collect(), id))
         }
+        None => Ok(Default::default()),
     }
-    out
 }
 
-fn from_base64(text: &str) -> Option<Vec<u8>> {
-    let (mut out, mut bits, mut have) = (Vec::new(), 0u32, 0);
-    for b in text.bytes().filter(|b| !b.is_ascii_whitespace() && *b != b'=') {
-        bits = bits << 6 | LETTERS.iter().position(|l| *l == b)? as u32;
-        have += 6;
-        if have >= 8 {
-            have -= 8;
-            out.push((bits >> have) as u8);
-            bits &= (1 << have) - 1;
-        }
+fn set_revoked(net: &ureq::Agent, api: &str, key: &str, id: u64, gone: bool) -> Result<Ids, String> {
+    let (mut list, file) = read_revoked(net, api, Some(key))?;
+    if gone { list.insert(id) } else { list.remove(&id) };
+    keep_list(net, api, key, "revoked.json", &json!({ "ids": list }).to_string(), file, if gone { "Take away someone's access" } else { "Give someone's access back" })?;
+    Ok(list)
+}
+
+/// The page for taking away someone's access.
+#[derive(Default)]
+pub struct Crowd {
+    words: String,
+    asked: bool,
+    sure: Option<u64>,
+    now: Arc<Mutex<Seen>>,
+}
+
+#[derive(Clone, Default)]
+struct Seen {
+    found: Option<Vec<Person>>,
+    gone: Option<Ids>,
+    /// Names are only kept on this PC.
+    names: std::collections::BTreeMap<u64, String>,
+    busy: bool,
+    trouble: Option<String>,
+}
+
+impl Crowd {
+    fn work(&self, ctx: &Context, job: impl FnOnce(&mut Seen) -> Result<(), String> + Send + 'static) {
+        let (now, ctx) = (self.now.clone(), ctx.clone());
+        let mut seen = {
+            let mut n = now.lock().unwrap_or_else(|e| e.into_inner());
+            (n.busy, n.trouble) = (true, None);
+            n.clone()
+        };
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&mut seen).map(|_| seen))).unwrap_or(Err("Something went wrong. Try again.".into()));
+            let mut n = now.lock().unwrap_or_else(|e| e.into_inner());
+            match result {
+                Ok(s) => *n = s,
+                Err(e) => n.trouble = Some(e),
+            }
+            n.busy = false;
+            ctx.request_repaint();
+        });
     }
-    Some(out)
+
+    pub fn show(&mut self, ui: &mut Ui, net: &ureq::Agent, friends: Option<&str>, data: &Path, acts: &mut Vec<Act>) {
+        let ctx = ui.ctx().clone();
+        let key = key::read(KEY_NAME);
+        let kept = data.join("dev").join("revoked-names.json");
+        if !std::mem::replace(&mut self.asked, true) {
+            let (net, key, kept) = (net.clone(), key.clone(), kept.clone());
+            self.work(&ctx, move |s| {
+                s.names = std::fs::read_to_string(kept).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+                s.gone = Some(read_revoked(&net, API, key.as_deref())?.0);
+                Ok(())
+            });
+        }
+        let seen = self.now.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        ScrollArea::vertical().id_salt("people").auto_shrink(false).show(ui, |ui| {
+            ui.set_max_width((ui.available_width() - 4.0).min(860.0));
+            let say = |ui: &mut Ui, text: &str| {
+                ui.add(Label::new(RichText::new(text).color(dim_color())).wrap());
+            };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("People's access").font(title(26.0)));
+                if seen.busy {
+                    ui.add(Spinner::new().size(20.0).color(accent_color()));
+                }
+            });
+            say(ui, "Someone without access can't use Friends: nobody sees them online, finds them or hears from them. Their own games and mods keep working. It takes up to about 10 minutes.");
+            say(ui, "GameDock doesn't know who people really are, so someone could come back under a new name.");
+            if let Some(t) = &seen.trouble {
+                note(ui, icon::WARNING, BAD, t);
+            }
+            ui.add_space(8.0);
+            ui.label(RichText::new("Developers").font(title(20.0)));
+            say(ui, "People you invited on GitHub can change GameDock and release it. Remove someone there and that stops straight away.");
+            if button(ui, icon::OPEN, "Manage developers on GitHub", Kind::Plain).clicked() {
+                let _ = open("https://github.com/xxgamerbubbaxx/GameDock/settings/access", "", None);
+            }
+            ui.add_space(8.0);
+            ui.label(RichText::new("Take away access").font(title(20.0)));
+            let Some(key) = key else {
+                note(ui, icon::SHIELD, accent_color(), "Connect GitHub first. It's the same key as for releasing.");
+                if button(ui, icon::OPEN, "Connect GitHub", Kind::Primary).clicked() {
+                    acts.push(Act::Release);
+                }
+                return;
+            };
+            let Some(friends) = friends else {
+                note(ui, icon::FRIENDS, accent_color(), "Turn on Friends first, so you can look people up.");
+                if button(ui, icon::FRIENDS, "Open Friends", Kind::Primary).clicked() {
+                    acts.push(Act::Show(View::Friends));
+                }
+                return;
+            };
+            ui.horizontal(|ui| {
+                let resp = look::search_box(ui, "revoke-find", &mut self.words, "Their GameDock name or friend code", 320.0);
+                ui.add_space(8.0);
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                if ui.add_enabled_ui(!seen.busy, |ui| button(ui, icon::SEARCH, "Search", Kind::Plain).clicked()).inner || enter && !seen.busy {
+                    let (words, friends) = (self.words.trim().to_string(), friends.to_string());
+                    self.sure = None;
+                    self.work(&ctx, move |s| {
+                        let server = friends::Client::new(Some(friends));
+                        let ask = |path: &str, body: Value| server.call(path, &body).map(friends::people).map_err(friends::Trouble::text);
+                        let mut list = if words.chars().filter(|c| c.is_ascii_alphanumeric()).count() == 8 { ask("who", json!({ "code": words })).unwrap_or_default() } else { vec![] };
+                        list.extend(ask("find", json!({ "name": words }))?);
+                        // Friends don't show up when searching, because they are on the list already.
+                        let circle = server.call("sync", &json!({})).map_err(friends::Trouble::text)?;
+                        let circle: Circle = serde_json::from_value(circle).map_err(|_| "The friends server sent an answer I couldn't read.")?;
+                        let low = words.to_lowercase();
+                        list.extend(circle.friends.into_iter().chain(circle.requests).chain(circle.sent).filter(|p| p.name.to_lowercase().contains(&low)));
+                        let mut once = Ids::new();
+                        list.retain(|p| once.insert(p.id));
+                        s.found = Some(list);
+                        Ok(())
+                    });
+                }
+            });
+            let change = |app: &Crowd, p: &Person, gone: bool| {
+                let (net, key, kept, p) = (net.clone(), key.clone(), kept.clone(), p.clone());
+                app.work(&ctx, move |s| {
+                    s.gone = Some(set_revoked(&net, API, &key, p.id, gone)?);
+                    if gone { s.names.insert(p.id, p.name.clone()) } else { s.names.remove(&p.id) };
+                    let _ = kept.parent().map(std::fs::create_dir_all);
+                    let _ = std::fs::write(&kept, serde_json::to_string(&s.names).unwrap_or_default());
+                    Ok(())
+                });
+            };
+            let row = |ui: &mut Ui, name: &str, add: &mut dyn FnMut(&mut Ui)| {
+                Frame::new().fill(card_color()).corner_radius(8.0).inner_margin(Margin::symmetric(16, 7)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.add_enabled_ui(!seen.busy, |ui| add(ui));
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.add(Label::new(RichText::new(name).font(bold(14.5))).truncate()));
+                        });
+                    });
+                });
+            };
+            let gone = seen.gone.clone().unwrap_or_default();
+            for p in seen.found.iter().flatten().filter(|p| !gone.contains(&p.id)) {
+                let sure = self.sure == Some(p.id);
+                row(ui, &p.name, &mut |ui| {
+                    if button(ui, icon::BLOCK, if sure { "Press again to take it away" } else { "Take away access" }, Kind::Danger).clicked() {
+                        if sure {
+                            change(self, p, true);
+                        }
+                        self.sure = if sure { None } else { Some(p.id) };
+                    }
+                });
+            }
+            if seen.found.as_ref().is_some_and(|f| f.iter().all(|p| gone.contains(&p.id))) {
+                say(ui, "Nobody found. People who switched off being found only show up by their friend code.");
+            }
+            if !gone.is_empty() {
+                ui.add_space(8.0);
+                ui.label(RichText::new("Without access").font(title(20.0)));
+                for id in &gone {
+                    let p = Person { id: *id, name: seen.names.get(id).cloned().unwrap_or(format!("Person {id}")), ..Default::default() };
+                    row(ui, &p.name, &mut |ui| {
+                        if button(ui, icon::UNDO, "Give it back", Kind::Plain).clicked() {
+                            change(self, &p, false);
+                        }
+                    });
+                }
+            }
+            ui.add_space(20.0);
+        });
+    }
 }
 
 /// The key lives in Windows' own password store.
@@ -833,6 +1006,30 @@ mod tests {
         assert!(!log.iter().any(|l| l.0.contains("heads/main") || l.0.starts_with("POST")), "the app's own code is left alone");
         let (url, _) = pretend(vec![("GET /contents/switches.json?ref=switches", 401, json!({}))]);
         assert!(set_switch(&net, &url, "github_pat_test", "mods", "", true, "").unwrap_err().contains("doesn't accept"));
+    }
+
+    #[test]
+    fn access_is_taken_and_given_back() {
+        let list = |ids: Value| json!({ "content": to_base64(json!({ "ids": ids }).to_string().as_bytes()), "sha": "f1" });
+        let github = |now: Option<Value>| pretend(vec![
+            ("GET /contents/revoked.json?ref=switches", if now.is_some() { 200 } else { 404 }, now.unwrap_or_default()), ("GET /git/ref/heads/switches", 200, json!({})),
+            ("GET ", 200, json!({})), ("GET /", 200, json!({})), ("PUT /contents/revoked.json", 200, json!({})),
+        ]);
+        let net = ureq::agent();
+        let sent = |log: Arc<Mutex<Vec<(String, Value)>>>| {
+            let put = log.lock().unwrap().iter().find(|l| l.0.starts_with("PUT")).unwrap().1.clone();
+            (String::from_utf8(from_base64(put["content"].as_str().unwrap()).unwrap()).unwrap(), put["sha"].clone(), put["branch"].clone())
+        };
+        let (url, log) = github(None);
+        assert_eq!(set_revoked(&net, &url, "github_pat_test", 7, true).unwrap(), Ids::from([7]));
+        assert_eq!(sent(log), (r#"{"ids":[7]}"#.into(), Value::Null, json!("switches")));
+        let (url, log) = github(Some(list(json!([3, 7]))));
+        assert_eq!(set_revoked(&net, &url, "github_pat_test", 7, false).unwrap(), Ids::from([3]));
+        assert_eq!(sent(log), (r#"{"ids":[3]}"#.into(), json!("f1"), json!("switches")));
+        // A list that can't be read is never written over.
+        let (url, log) = github(Some(json!({ "content": to_base64(b"oops"), "sha": "f1" })));
+        assert!(set_revoked(&net, &url, "github_pat_test", 7, true).is_err());
+        assert!(!log.lock().unwrap().iter().any(|l| l.0.starts_with("PUT")));
     }
 
     #[test]

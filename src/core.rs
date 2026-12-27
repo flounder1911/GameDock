@@ -90,6 +90,8 @@ pub struct State {
     pub diary: BTreeMap<u16, HashMap<String, u64>>,
     pub counting_since: u64,
     pub no_intro: bool,
+    /// Whether others may find this person by name. None until they have been asked.
+    pub find: Option<bool>,
     /// Set once this PC is part of a GameDock account. Then `friends_key` is that account's key too.
     pub account: Option<crate::account::Account>,
 }
@@ -266,6 +268,33 @@ pub fn patch_notes() -> Vec<(&'static str, Vec<&'static str>)> {
         }
     }
     out
+}
+
+const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub fn to_base64(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for c in bytes.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            out.push(if i <= c.len() { LETTERS[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
+}
+
+pub fn from_base64(text: &str) -> Option<Vec<u8>> {
+    let (mut out, mut bits, mut have) = (Vec::new(), 0u32, 0);
+    for b in text.bytes().filter(|b| !b.is_ascii_whitespace() && *b != b'=') {
+        bits = bits << 6 | LETTERS.iter().position(|l| *l == b)? as u32;
+        have += 6;
+        if have >= 8 {
+            have -= 8;
+            out.push((bits >> have) as u8);
+            bits &= (1 << have) - 1;
+        }
+    }
+    Some(out)
 }
 
 /// Month and day on this PC's own calendar.

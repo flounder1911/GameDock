@@ -12,9 +12,33 @@ pub enum Get {
     SteamInstall(String),
     /// A giveaway has to be added to the account on its store page first.
     SteamPage(String),
-    Page(String),
+    /// The game's name in the address of its Epic page. None when Epic didn't say.
+    Epic(Option<String>),
     /// Not out yet.
     Wait,
+}
+
+impl Get {
+    /// The game's page on the store's website.
+    pub fn page(&self) -> Option<String> {
+        Some(match self {
+            Get::SteamInstall(app) | Get::SteamPage(app) => format!("https://store.steampowered.com/app/{app}/"),
+            Get::Epic(Some(slug)) => format!("https://store.epicgames.com/en-US/p/{slug}"),
+            Get::Epic(None) => "https://store.epicgames.com/en-US/free-games".into(),
+            Get::Wait => return None,
+        })
+    }
+
+    /// Opens it in the store's own program, where people are signed in already.
+    pub fn program(&self) -> Option<String> {
+        Some(match self {
+            Get::SteamInstall(app) => format!("steam://install/{app}"),
+            Get::SteamPage(app) => format!("steam://store/{app}"),
+            Get::Epic(Some(slug)) => format!("com.epicgames.launcher://store/p/{slug}"),
+            Get::Epic(None) => "com.epicgames.launcher://store/free-games".into(),
+            Get::Wait => return None,
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -48,12 +72,15 @@ pub fn load(net: &ureq::Agent) -> List {
         Err(e) => out.missing.push(e),
     }
     let search = "https://store.steampowered.com/search/results/?query&maxprice=free&category1=998&json=1&cc=US&l=english";
-    match (get(&format!("{search}&specials=1"), "Steam"), get(&format!("{search}&filter=topsellers"), "Steam")) {
-        (Ok(gifts), Ok(always)) => {
-            out.now.extend(steam(&gifts).into_iter().map(|(app, title)| Free { get: Get::SteamPage(app.clone()), ..steam_game(app, title) }));
-            out.always = steam(&always).into_iter().filter(|(app, _)| !out.now.iter().any(|n| n.app.as_ref() == Some(app))).take(30).map(|(app, title)| steam_game(app, title)).collect();
-        }
-        (Err(e), _) | (_, Err(e)) => out.missing.push(e),
+    // Each list counts by itself, so one that fails doesn't hide the other.
+    match get(&format!("{search}&specials=1"), "Steam") {
+        Ok(gifts) => out.now.extend(steam(&gifts).into_iter().map(|(app, title)| Free { get: Get::SteamPage(app.clone()), ..steam_game(app, title) })),
+        Err(e) => out.missing.push(e),
+    }
+    match get(&format!("{search}&filter=topsellers"), "Steam") {
+        Ok(always) => out.always = steam(&always).into_iter().filter(|(app, _)| !out.now.iter().any(|n| n.app.as_ref() == Some(app))).take(30).map(|(app, title)| steam_game(app, title)).collect(),
+        Err(e) if !out.missing.contains(&e) => out.missing.push(e),
+        Err(_) => {}
     }
     out
 }
@@ -92,11 +119,11 @@ fn epic(j: &Value, now: u64) -> (Vec<Free>, Vec<Free>) {
             .into_iter()
             .filter_map(|s| s.as_str())
             .map(|s| s.trim_end_matches("/home"))
-            .find(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
-        let page = slug.map_or("https://store.epicgames.com/en-US/free-games".to_string(), |s| format!("https://store.epicgames.com/en-US/p/{s}"));
+            .find(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+            .map(str::to_string);
         let make = |when, get| Free { title: title.clone(), store: "Epic Games", app: None, picture: picture.clone(), when, get };
         if let Some((_, end)) = offers("promotionalOffers").into_iter().find(|(start, end)| *start <= now && now < *end) {
-            free.push(make(end, Get::Page(page)));
+            free.push(make(end, Get::Epic(slug)));
         } else if let Some((start, _)) = offers("upcomingPromotionalOffers").into_iter().filter(|(start, _)| *start > now).min() {
             soon.push(make(start, Get::Wait));
         }
@@ -144,8 +171,10 @@ mod tests {
         ] } } } });
         let (free, soon) = epic(&j, iso("2026-12-23T18:00:00.000Z").unwrap());
         assert_eq!(free.iter().map(|f| f.title.as_str()).collect::<Vec<_>>(), ["Free", "Odd"]);
-        assert_eq!(free[0].get, Get::Page("https://store.epicgames.com/en-US/p/free-game".into()));
-        assert_eq!(free[1].get, Get::Page("https://store.epicgames.com/en-US/free-games".into()));
+        assert_eq!(free[0].get, Get::Epic(Some("free-game".into())));
+        assert_eq!(free[0].get.page().unwrap(), "https://store.epicgames.com/en-US/p/free-game");
+        assert_eq!(free[0].get.program().unwrap(), "com.epicgames.launcher://store/p/free-game");
+        assert_eq!(free[1].get.page().unwrap(), "https://store.epicgames.com/en-US/free-games");
         assert_eq!((soon.len(), soon[0].title.as_str(), &soon[0].get), (1, "Next", &Get::Wait));
         assert_eq!(time_left(100_000, 0), "27 hours");
         assert_eq!(time_left(3 * 86_400, 0), "3 days");

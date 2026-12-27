@@ -51,6 +51,12 @@ impl App {
     /// Things GameDock does by itself every so often.
     pub(super) fn chores(&mut self, ctx: &Context) {
         let time = ctx.input(|i| i.time);
+        // Asked once, before anyone can be found. Not while something else is going on.
+        let ready = time > 5.0 && self.intro.is_none() && self.dialog.is_none() && self.busy.is_none() && !self.friends_busy && self.view == View::Library;
+        let known = self.saved.friends_key.is_none() || self.circle.is_some();
+        if self.saved.find.is_none() && ready && known && !cfg!(feature = "shots") && self.off("friends").is_none() {
+            self.dialog = Some(Dialog::Findable);
+        }
         if time >= self.switches_at {
             self.switches_at = time + 30.0 * 60.0;
             let (net, data) = (self.net.clone(), self.data.clone());
@@ -219,6 +225,104 @@ impl App {
     }
 
     // ------------------------------------------------------------ year in review
+
+    pub(super) fn findable_dialog(&mut self, ctx: &Context, acts: &mut Vec<Act>) {
+        if !matches!(self.dialog, Some(Dialog::Findable)) {
+            return;
+        }
+        let new = self.saved.friends_key.is_none();
+        let frame = Frame::new().fill(side_color()).stroke(Stroke::new(1.0, line_color())).corner_radius(12.0).inner_margin(24.0);
+        Modal::new(Id::unique("findable")).frame(frame).backdrop_color(Color32::from_black_alpha(170)).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.label(RichText::new("People can find you on GameDock").font(title(21.0)));
+            ui.add(Label::new("Others can look you up by your GameDock name and send you a friend request. They see your name and nothing else, unless you accept.").wrap());
+            if new {
+                ui.add_space(4.0);
+                ui.add(Label::new(RichText::new("Pick the name they see. It's best not to use your real one. This also turns on Friends, so friends you accept see when you're online and what you play.").color(dim_color())).wrap());
+                look::field(ui, icon::PERSON, "found-name", &mut self.my_name, "Your GameDock name", 300.0, 24);
+            }
+            ui.add(Label::new(RichText::new("You can change this at any time in Settings under Privacy.").color(dim_color())).wrap());
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let ready = !new || !self.my_name.trim().is_empty();
+                if ui.add_enabled_ui(ready, |ui| button(ui, icon::DONE, "OK, let people find me", Kind::Primary).clicked()).inner {
+                    acts.push(Act::Findable(true));
+                    if new {
+                        acts.push(Act::Friends(Ask::Join(self.my_name.trim().into(), None)));
+                    }
+                }
+                if button(ui, icon::HIDE, "Keep me hidden", Kind::Plain).clicked() {
+                    acts.push(Act::Findable(false));
+                }
+            });
+        });
+    }
+
+    /// The part of the Friends page for finding people by name.
+    pub(super) fn find_people(&mut self, ui: &mut Ui, acts: &mut Vec<Act>) {
+        ui.add_space(14.0);
+        ui.label(RichText::new("Find people").font(title(20.0)));
+        let look_for = |app: &mut App| {
+            app.finding = app.ask.send(Ask::Find(app.their_name.trim().into())).is_ok();
+        };
+        if self.found.is_none() && !self.finding {
+            look_for(self);
+        }
+        ui.horizontal(|ui| {
+            let resp = look::search_box(ui, "find-people", &mut self.their_name, "Search by GameDock name", 300.0);
+            ui.add_space(8.0);
+            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            if ui.add_enabled_ui(!self.finding, |ui| button(ui, icon::SEARCH, "Search", Kind::Plain).clicked()).inner || enter && !self.finding {
+                look_for(self);
+            }
+            if self.finding {
+                ui.add(Spinner::new().size(20.0).color(accent_color()));
+            }
+        });
+        match &self.found {
+            None => {}
+            Some(Err(why)) => note(ui, icon::WARNING, BAD, why),
+            Some(Ok(list)) if list.is_empty() => {
+                ui.label(RichText::new(if self.their_name.trim().is_empty() { "Nobody new to find right now." } else { "Nobody found with that name. They may have switched off being found." }).color(dim_color()));
+            }
+            Some(Ok(list)) => {
+                let mut added = None;
+                for p in list {
+                    Frame::new().fill(card_color()).corner_radius(8.0).inner_margin(Margin::symmetric(16, 7)).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if button(ui, icon::BLOCK, "", Kind::Danger).on_hover_text("Block").clicked() {
+                                    acts.push(block(p));
+                                }
+                                if ui.add_enabled_ui(!self.friends_busy, |ui| button(ui, icon::ADD, "Add", Kind::Plain).clicked()).inner {
+                                    acts.push(super::send("add", p, format!("Request sent to {}.", p.name)));
+                                    added = Some(p.id);
+                                }
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    ui.add(Label::new(RichText::new(&p.name).font(bold(14.5))).truncate());
+                                });
+                            });
+                        });
+                    });
+                }
+                if let (Some(id), Some(Ok(list))) = (added, &mut self.found) {
+                    list.retain(|p| p.id != id);
+                }
+            }
+        }
+    }
+
+    pub(super) fn maker_page(&mut self, ui: &mut Ui) {
+        if self.off_note(ui, "maker") {
+            return;
+        }
+        // Read directly, because a game needs to know what is being held down.
+        let held = (self.studio.playing() && self.pad.connected.load(Ordering::Relaxed)).then(pad::held).flatten();
+        let ctx = ui.ctx().clone();
+        if let Some((text, color)) = self.studio.show(ui, &self.data, held) {
+            self.say(&ctx, text, color);
+        }
+    }
 
     pub(super) fn review_page(&mut self, ui: &mut Ui, acts: &mut Vec<Act>) {
         let (year, _, _) = today();
@@ -579,6 +683,10 @@ impl App {
             ctx.request_repaint();
             self.pad_used = true;
             match p {
+                // While someone plays a game of their own, the buttons belong to that game.
+                Press::Select | Press::Play if self.view == View::Maker && self.studio.playing() => self.studio.press(p == Press::Play),
+                Press::Back if self.view == View::Maker && self.studio.inside() => self.studio.back(),
+                _ if self.view == View::Maker && self.studio.playing() => {}
                 Press::Select => press(Key::Enter, false),
                 Press::Up | Press::Down | Press::Left | Press::Right if !focused && self.dialog.is_none() && self.pad_home.is_some() => {
                     ctx.memory_mut(|m| m.request_focus(self.pad_home.unwrap()));
@@ -637,17 +745,29 @@ impl App {
 
     // ------------------------------------------------------------ startup animation
 
+    /// The logo is built from sparks, the name follows, and two doors open on the library.
     pub(super) fn intro(&mut self, ctx: &Context) {
-        const LENGTH: f64 = 1.7;
-        let Some(start) = &mut self.intro else { return };
-        let time = ctx.input(|i| i.time);
-        // The first frames are slow while everything loads. Count from when it is smooth.
-        if start.1 < 3 {
-            *start = (time, start.1 + 1);
+        const LENGTH: f64 = 2.9;
+        const OPEN: f64 = 2.35;
+        let Some((clock, smooth)) = &mut self.intro else { return };
+        // It has a clock of its own. When loading holds a frame up, the animation waits instead of
+        // skipping ahead.
+        let dt = ctx.input(|i| i.unstable_dt) as f64;
+        if *clock < 0.0 {
+            // Starts once the window runs smoothly, or after a second at the latest.
+            *smooth = if dt < 0.03 { *smooth + 1 } else { 0 };
+            *clock = if *smooth >= 5 { 0.0 } else { *clock + dt.min(0.1) };
+        } else {
+            *clock += dt.min(1.0 / 30.0);
         }
-        let t = time - start.0;
-        let skip = t > 0.15 && (ctx.input(|i| i.pointer.any_pressed() || i.events.iter().any(|e| matches!(e, Event::Key { pressed: true, .. }))));
-        if t >= LENGTH || skip {
+        let t = clock.max(0.0);
+        // A key that was already down when GameDock opened doesn't count.
+        let skip = t > 0.4 && t < OPEN && ctx.input(|i| i.pointer.any_pressed() || i.events.iter().any(|e| matches!(e, Event::Key { pressed: true, repeat: false, .. })));
+        if skip {
+            // Goes straight to the doors, so it never ends in a jump.
+            *clock = OPEN;
+        }
+        if t >= LENGTH {
             self.intro = None;
             return;
         }
@@ -657,34 +777,106 @@ impl App {
         // An area of its own, so a click that skips the animation doesn't also press something below.
         Area::new(Id::unique("intro")).order(Order2::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
             let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
-            let out = 1.0 - ease(part(LENGTH - 0.35, LENGTH));
             let p = ui.painter();
-            p.rect_filled(rect, 0.0, bg_color().gamma_multiply(out));
-            let grow = ease(part(0.0, 0.45));
-            // A little too big and back again.
-            let bounce = 1.0 + 0.16 * (part(0.25, 0.75) * std::f32::consts::PI).sin();
-            let slide = ease(part(0.55, 1.0));
-            let word = p.layout_no_wrap(APP.to_uppercase(), title(46.0), ink_color());
-            let (size, gap) = (84.0 * grow * bounce + (1.0 - out) * 26.0, 24.0);
-            let shift = (word.size().x + gap) / 2.0 * slide;
-            let middle = rect.center() - vec2(shift, 0.0);
-            for wait in [0.3, 0.45] {
-                let ring = part(wait, wait + 0.7);
-                if ring > 0.0 && ring < 1.0 {
-                    p.circle_stroke(middle, 50.0 + 150.0 * ease(ring), Stroke::new(3.0 * (1.0 - ring), fire_color().gamma_multiply((1.0 - ring) * 0.7)));
+            let (c, fire) = (rect.center(), fire_color());
+            let door = part(OPEN, LENGTH);
+            let apart = door * door * (3.0 - 2.0 * door) * (rect.width() / 2.0 + 30.0);
+            let dark = bg_color().lerp_to_gamma(Color32::BLACK, 0.45);
+            for (side, x0, x1) in [(-1.0, rect.left(), c.x), (1.0, c.x, rect.right())] {
+                let half = Rect::from_min_max(pos2(x0 + side * apart, rect.top()), pos2(x1 + side * apart, rect.bottom()));
+                p.rect_filled(half.expand2(vec2(0.5, 0.0)), 0.0, dark);
+                if apart > 0.0 {
+                    let edge = if side < 0.0 { half.right() } else { half.left() };
+                    for (wide, strength) in [(26.0, 0.10), (12.0, 0.22), (3.0, 1.0)] {
+                        p.rect_filled(Rect::from_center_size(pos2(edge, rect.center().y), vec2(wide, rect.height())), 0.0, fire.gamma_multiply(strength * (1.0 - door)));
+                    }
                 }
             }
-            let tile = Rect::from_center_size(middle, Vec2::splat(size));
-            p.rect_filled(tile, size * 0.2, fire_color().gamma_multiply(out));
+            let still = 1.0 - ease(part(OPEN, OPEN + 0.28));
+            if still <= 0.0 {
+                return;
+            }
+            // A floor of light running towards you.
+            let floor = part(0.0, 0.6) * still;
+            let level = rect.top() + rect.height() * 0.68;
+            for n in -14..=14 {
+                let far = pos2(c.x + n as f32 * 26.0, level);
+                let near = pos2(c.x + n as f32 * 190.0, rect.bottom());
+                p.line_segment([far, near], Stroke::new(1.0, fire.gamma_multiply(0.20 * floor)));
+            }
+            for n in 0..9 {
+                let z = ((n as f32 + t as f32 * 1.6) % 9.0) / 9.0;
+                p.hline(rect.x_range(), level + (rect.bottom() - level) * z * z, Stroke::new(1.0, fire.gamma_multiply(0.30 * floor * z)));
+            }
+            // Sparks fly in from everywhere and become the logo.
+            let near = rect.width().hypot(rect.height()) * 0.5;
+            for n in 0..90 {
+                let odd = |k: f32| ((n as f32 * k).sin() * 43_758.547).fract().abs();
+                let go = part(odd(12.9) as f64 * 0.35, 0.55 + odd(78.2) as f64 * 0.35);
+                if go <= 0.0 || go >= 1.0 {
+                    continue;
+                }
+                let way = Vec2::angled(odd(39.4) * std::f32::consts::TAU + (1.0 - go) * 0.9);
+                let at = |g: f32| c + way * near * (1.0 - g * g * g) * (0.55 + 0.45 * odd(5.7));
+                let color = if n % 4 == 0 { accent_color() } else if n % 4 == 1 { Color32::WHITE } else { fire_lit_color() };
+                p.line_segment([at((go - 0.07).max(0.0)), at(go)], Stroke::new(1.2 + 2.0 * odd(3.1), color.gamma_multiply(go)));
+            }
+            // The hit: a flash, rings and splinters.
+            let hit = 0.85;
+            let flash = part(hit, hit + 0.45);
+            if flash > 0.0 && flash < 1.0 {
+                for (size, strength) in [(360.0, 0.10), (220.0, 0.16), (120.0, 0.35)] {
+                    p.circle_filled(c, size * (0.4 + ease(flash)), fire_lit_color().gamma_multiply(strength * (1.0 - flash)));
+                }
+            }
+            for wait in [0.0, 0.12, 0.26] {
+                let ring = part(hit + wait, hit + wait + 0.75);
+                if ring > 0.0 && ring < 1.0 {
+                    p.circle_stroke(c, 46.0 + 330.0 * ease(ring), Stroke::new(5.0 * (1.0 - ring), fire.gamma_multiply((1.0 - ring) * 0.8)));
+                }
+            }
+            for n in 0..26 {
+                let go = part(hit, hit + 0.8);
+                if go > 0.0 && go < 1.0 {
+                    let way = Vec2::angled(n as f32 * 2.399);
+                    let spot = c + way * (50.0 + ease(go) * (120.0 + (n * 37 % 90) as f32)) + vec2(0.0, go * go * 70.0);
+                    p.circle_filled(spot, 3.4 * (1.0 - go), if n % 3 == 0 { Color32::WHITE } else { fire_lit_color() });
+                }
+            }
+            let word: Vec<_> = APP.to_uppercase().chars().map(|l| p.layout_no_wrap(l.to_string(), title(52.0), Color32::PLACEHOLDER)).collect();
+            let wide: f32 = word.iter().map(|g| g.size().x).sum();
+            let land = part(hit - 0.12, hit + 0.1);
+            // Lands a little too big, then settles.
+            let settle = part(hit + 0.1, hit + 0.6);
+            let bounce = 1.0 + 0.22 * (1.0 - settle) * (settle * 9.0).cos() * land;
+            let slide = ease(part(1.2, 1.6));
+            let leave = 1.0 + (1.0 - still) * 0.5;
+            let size = 92.0 * land * bounce * leave;
+            let gap = 26.0;
+            let middle = c - vec2((wide + gap) / 2.0 * slide, 0.0);
+            for (more, strength) in [(34.0, 0.05), (20.0, 0.09), (9.0, 0.16)] {
+                let glow = 0.75 + 0.25 * (t as f32 * 5.0).sin();
+                p.rect_filled(Rect::from_center_size(middle, Vec2::splat(size + more * land)), (size + more) * 0.24, fire.gamma_multiply(strength * glow * land * still));
+            }
+            p.rect_filled(Rect::from_center_size(middle, Vec2::splat(size)), size * 0.2, fire.gamma_multiply(still));
             let r = size * 0.24;
             let tip = [vec2(r * 1.05, 0.0), vec2(-r * 0.75, r), vec2(-r * 0.75, -r)].map(|v| middle + v);
-            p.add(Shape::convex_polygon(tip.to_vec(), Color32::WHITE.gamma_multiply(out * grow), Stroke::NONE));
-            if slide > 0.0 {
-                let left = middle.x + 42.0 + gap;
-                let clip = Rect::from_min_max(pos2(left, rect.top()), pos2(left + word.size().x * slide + 2.0, rect.bottom()));
-                let spot = pos2(left - (1.0 - slide) * 30.0, middle.y - word.size().y / 2.0);
-                p.with_clip_rect(clip).galley_with_override_text_color(spot, word, ink_color().gamma_multiply(out * slide));
+            p.add(Shape::convex_polygon(tip.to_vec(), Color32::WHITE.gamma_multiply(land * still), Stroke::NONE));
+            // The letters drop in one after another, and a gleam runs over them.
+            let mut x = middle.x + 46.0 + gap;
+            let gleam = part(1.85, 2.3);
+            for (n, letter) in word.into_iter().enumerate() {
+                let from = 1.25 + n as f64 * 0.045;
+                let (show, fall) = (part(from, from + 0.18), ease(part(from, from + 0.32)));
+                let spot = x + letter.size().x / 2.0;
+                let lit = (1.0 - ((spot - middle.x - 46.0) / wide.max(1.0) - (gleam * 1.6 - 0.3)).abs() * 6.0).max(0.0) * if gleam > 0.0 && gleam < 1.0 { 1.0 } else { 0.0 };
+                let color = ink_color().lerp_to_gamma(fire_lit_color(), lit).gamma_multiply(show * still);
+                let (w, h) = (letter.size().x, letter.size().y);
+                p.galley_with_override_text_color(pos2(x, c.y - h / 2.0 - (1.0 - fall) * 46.0), letter, color);
+                x += w;
             }
+            let line = ease(part(1.65, 2.1)) * wide;
+            p.rect_filled(Rect::from_min_size(pos2(middle.x + 46.0 + gap, c.y + 34.0), vec2(line, 3.0)), 1.5, fire.gamma_multiply(still));
         });
         ctx.request_repaint();
     }
