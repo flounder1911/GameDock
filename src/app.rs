@@ -16,8 +16,10 @@ use crate::pad::{self, Pad};
 use crate::pictures::{Pictures, Source};
 use crate::plugins::{self, Item, Plugin};
 use crate::progress::Progress;
+use crate::gallery::Shot;
 use crate::scanner::{self, file_name};
 use crate::setup;
+use crate::shop::Item as ShopItem;
 use crate::studio::Studio;
 use crate::system::{self, Load, Pc};
 use crate::switches::Switches;
@@ -32,9 +34,14 @@ use std::sync::{Arc, Mutex};
 
 #[path = "extras.rs"]
 mod extras;
+#[path = "more.rs"]
+mod more;
 #[cfg(feature = "dev")]
 #[path = "release.rs"]
 mod release;
+#[cfg(feature = "dev")]
+#[path = "stock.rs"]
+mod stock;
 
 #[derive(Clone, PartialEq)]
 enum View {
@@ -51,6 +58,13 @@ enum View {
     Review,
     /// Games people make themselves.
     Maker,
+    Shots,
+    /// Which games to uninstall when a drive is full.
+    Space,
+    /// Games from GameDock's maker.
+    Shop,
+    #[cfg(feature = "dev")]
+    Stock,
     #[cfg(feature = "dev")]
     Switches,
     #[cfg(feature = "dev")]
@@ -68,6 +82,8 @@ enum Filter {
     Modded,
     Unplayed,
     Store(String),
+    /// One of the person's own collections, by name.
+    Group(String),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -84,6 +100,7 @@ enum Tab {
     News,
     Graphics,
     Saves,
+    Shots,
 }
 
 /// The mod browser of the game page that is open.
@@ -123,6 +140,14 @@ enum Dialog {
     DropAccount,
     /// Says that people can be found by name, and lets them choose.
     Findable,
+    /// Which collections a game is in, and the name typed for a new one.
+    Groups { game: String, name: String },
+    /// Makes a collection, or changes the one called `old`.
+    Group { old: Option<String>, name: String, games: Vec<String>, sure: bool },
+    /// A screenshot. `game` is set when it was opened from that game's page.
+    Shot { file: PathBuf, game: Option<String> },
+    /// Takes a game from GameDock's store off this PC.
+    DropItem { id: String, name: String },
     /// Shown once after an update.
     WhatsNew,
 }
@@ -176,6 +201,11 @@ enum Msg {
     AccountGone(Result<(), String>),
     /// The year in review as a picture.
     Shot(ColorImage),
+    Shots(Vec<Shot>),
+    PickedShots(Option<PathBuf>),
+    CopiedShot(Option<ColorImage>),
+    Shop(Result<Vec<ShopItem>, String>),
+    GotItem(Box<ShopItem>, Result<ManualGame, String>),
     Finished(Result<String, String>),
 }
 
@@ -264,6 +294,21 @@ enum Act {
     SignOutOthers,
     DropAccount,
     Intro(bool),
+    /// Puts a game in a collection, or takes it out.
+    InGroup(String, String),
+    KeepGroup { old: Option<String>, name: String, games: Vec<String>, stay: bool },
+    DropGroup(String),
+    Uninstall(String),
+    FindShots,
+    PickShots,
+    DropShots(PathBuf),
+    CopyShot(PathBuf),
+    ShotAsPhoto(PathBuf),
+    ShowFile(PathBuf),
+    LoadShop,
+    GetItem(Box<ShopItem>),
+    Buy(String, String),
+    DropItem(String),
 }
 
 pub struct App {
@@ -373,6 +418,9 @@ pub struct App {
     snap: Option<(u32, Vec2)>,
     snap_from: Pos2,
     studio: Studio,
+    more: more::Kept,
+    #[cfg(feature = "dev")]
+    stock: stock::Stock,
     typed_code: String,
     /// The code on screen, and until when it works. A recovery code doesn't run out.
     shown_code: Option<(String, Option<f64>)>,
@@ -484,6 +532,9 @@ impl App {
             snap: None,
             snap_from: Pos2::ZERO,
             studio: Studio::default(),
+            more: Default::default(),
+            #[cfg(feature = "dev")]
+            stock: Default::default(),
             typed_code: String::new(),
             shown_code: None,
             syncing: false,
@@ -975,7 +1026,8 @@ impl App {
                         b.loading = false;
                     }
                     self.news.retain(|_, n| n.is_some());
-                    self.free_busy = false;
+                    (self.free_busy, self.more.shots_busy, self.more.shop_busy) = (false, false, false);
+                    self.progress = None;
                     self.say(ctx, "Something went wrong inside GameDock. Please try that again.", BAD);
                 }
                 Msg::PickedGame(None) | Msg::PickedMod(_, None) => self.picking = false,
@@ -1057,6 +1109,21 @@ impl App {
                     ctx.copy_image(image);
                     self.say(ctx, "Copied. Paste it wherever you want to share it.", GOOD);
                 }
+                Msg::Shots(list) => (self.more.shots, self.more.shots_busy) = (Some(list), false),
+                Msg::PickedShots(dir) => {
+                    self.picking = false;
+                    if let Some(d) = dir.filter(|d| !self.saved.shot_dirs.contains(d)) {
+                        self.change(ctx, |s| s.shot_dirs.push(d));
+                        self.more.shots = None;
+                    }
+                }
+                Msg::CopiedShot(Some(image)) => {
+                    ctx.copy_image(image);
+                    self.say(ctx, "Copied. Paste it wherever you want to share it.", GOOD);
+                }
+                Msg::CopiedShot(None) => self.say(ctx, "That picture can't be read.", BAD),
+                Msg::Shop(result) => (self.more.shop, self.more.shop_busy) = (Some((now(), result)), false),
+                Msg::GotItem(item, result) => self.got_item(ctx, *item, result),
                 Msg::Finished(result) => {
                     self.busy = None;
                     self.newer_at = self.newer_at.min(ctx.input(|i| i.time) + 3.0);
@@ -1160,6 +1227,7 @@ impl App {
             return;
         }
         self.pictures.forget("web:");
+        self.pictures.forget("shot:");
         let from_news = matches!(self.view, View::Web(_)) && self.tab == Tab::News;
         self.browser = None;
         if !matches!(view, View::Web(_)) {
@@ -1217,7 +1285,7 @@ impl App {
     fn act(&mut self, ctx: &Context, act: Act) {
         if let Some(why) = App::feature_of(&act).and_then(|f| self.off(f)) {
             // Pages that load by themselves show the reason on the page.
-            if !matches!(act, Act::LoadFree | Act::LoadNews(_)) {
+            if !matches!(act, Act::LoadFree | Act::LoadNews(_) | Act::LoadShop | Act::FindShots) {
                 self.say(ctx, why, BAD);
             }
             return;
@@ -1341,7 +1409,10 @@ impl App {
                     Msg::Finished(done)
                 });
             }
+            Act::InGroup(..) | Act::KeepGroup { .. } | Act::DropGroup(_) | Act::Uninstall(_) | Act::FindShots | Act::PickShots | Act::DropShots(_) | Act::CopyShot(_)
+            | Act::ShotAsPhoto(_) | Act::ShowFile(_) | Act::LoadShop | Act::GetItem(_) | Act::Buy(..) | Act::DropItem(_) => self.more_act(ctx, act),
             Act::Close => {
+                self.pictures.forget("bigshot:");
                 self.dialog = None;
                 self.shown_code = None;
             }
@@ -1787,6 +1858,10 @@ impl App {
         if shown(&Filter::Hidden) > 0 || self.filter == Filter::Hidden {
             pick(ui, icon::HIDE, "Hidden", Filter::Hidden);
         }
+        for g in &self.saved.groups {
+            pick(ui, icon::LIBRARY, &g.name, Filter::Group(g.name.clone()));
+        }
+        row(ui, icon::ADD, "New collection", false, Act::Ask(Dialog::Group { old: None, name: String::new(), games: vec![], sure: false }));
         let mine: Vec<&Plugin> = self.plugins.iter().filter(|p| p.has_script() && self.saved.plugins.contains(&p.id)).collect();
         if !mine.is_empty() {
             head(ui, "PLUGINS");
@@ -1799,10 +1874,14 @@ impl App {
         {
             row(ui, icon::OPEN, "Release this build", self.desk.open, Act::Release);
             row(ui, icon::BLOCK, "Switch features off", self.view == View::Switches, Act::Show(View::Switches));
+            row(ui, icon::SHOP, "Your store", self.view == View::Stock, Act::Show(View::Stock));
             row(ui, icon::PERSON, "People's access", self.view == View::People, Act::Show(View::People));
         }
         row(ui, icon::GAME, "Make a game", self.view == View::Maker, Act::Show(View::Maker));
+        row(ui, icon::SHOP, "GameDock store", self.view == View::Shop, Act::Show(View::Shop));
         row(ui, icon::GIFT, "Free games", self.view == View::Free, Act::Show(View::Free));
+        row(ui, icon::CAMERA, "Screenshots", self.view == View::Shots, Act::Show(View::Shots));
+        row(ui, icon::DRIVE, "Free up space", self.view == View::Space, Act::Show(View::Space));
         row(ui, icon::CHART, &format!("Your {}", today().0), self.view == View::Review, Act::Show(View::Review));
         row(ui, icon::DICE, "Surprise me", false, Act::Surprise);
         for (name, program, args) in &self.utilities {
@@ -2398,6 +2477,7 @@ impl App {
             Filter::Store(s) => !hidden && g.store == *s,
             Filter::Modded => !hidden && self.saved.mods.iter().any(|m| m.game_id == g.id),
             Filter::Unplayed => !hidden && g.last_played == 0,
+            Filter::Group(n) => !hidden && self.saved.groups.iter().any(|c| c.name == *n && c.games.contains(&g.id)),
         }
     }
 
@@ -2421,6 +2501,7 @@ impl App {
                     _ if self.filter == Filter::Hidden => "Nothing is hidden.",
                     _ if self.filter == Filter::Modded => "No game has mods from GameDock yet. Open a game to browse its mods.",
                     _ if self.filter == Filter::Unplayed => "You've played everything here.",
+                    _ if matches!(self.filter, Filter::Group(_)) => "This collection is empty. Press Change to put games in it.",
                     _ => "No games found. Install one from a store, or press Add game to pick one yourself.",
                 };
                 ui.add_space(80.0);
@@ -2460,13 +2541,18 @@ impl App {
                 Filter::Hidden => "Hidden",
                 Filter::Modded => "Modded games",
                 Filter::Unplayed => "Not played yet",
-                Filter::Store(s) => s,
+                Filter::Store(s) | Filter::Group(s) => s,
             };
             ui.label(RichText::new(name).font(bold(16.0)));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(4.0);
                 if button(ui, icon::REFRESH, "", Kind::Plain).on_hover_text("Look for newly installed games").clicked() {
                     acts.push(Act::Rescan);
+                }
+                if let Some(g) = self.saved.groups.iter().find(|g| self.filter == Filter::Group(g.name.clone())) {
+                    if button(ui, icon::EDIT, "Change", Kind::Plain).on_hover_text("Its name and the games in it").clicked() {
+                        acts.push(Act::Ask(Dialog::Group { old: Some(g.name.clone()), name: g.name.clone(), games: g.games.clone(), sure: false }));
+                    }
                 }
                 if button(ui, icon::ADD, "Add game", Kind::Plain).clicked() {
                     acts.push(Act::AddGame);
@@ -2646,6 +2732,9 @@ impl App {
             if button(ui, if fav { icon::STAR_ON } else { icon::STAR }, "", Kind::Plain).on_hover_text(hint).clicked() {
                 acts.push(Act::Favorite(g.id.clone()));
             }
+            if button(ui, icon::LIBRARY, "", Kind::Plain).on_hover_text("Put it in a collection").clicked() {
+                acts.push(Act::Ask(Dialog::Groups { game: g.id.clone(), name: String::new() }));
+            }
             let hidden = self.saved.hidden.contains(&g.id);
             let hint = if hidden { "Show in library" } else { "Hide from library" };
             if button(ui, if hidden { icon::SHOW } else { icon::HIDE }, "", Kind::Plain).on_hover_text(hint).clicked() {
@@ -2676,7 +2765,7 @@ impl App {
             ui.horizontal(|ui| {
                 let newer = mine.iter().filter(|m| self.newer.contains_key(&m.id)).count();
                 let count = if newer > 0 { format!("Installed ({})  ·  {}", mine.len(), plural(newer, "update")) } else { format!("Installed ({})", mine.len()) };
-                if let Some(t) = choice(ui, self.tab, &[(Tab::Browse, "Browse mods"), (Tab::Installed, &count), (Tab::News, "News and leaks"), (Tab::Graphics, "Graphics"), (Tab::Saves, "Saves")]) {
+                if let Some(t) = choice(ui, self.tab, &[(Tab::Browse, "Browse mods"), (Tab::Installed, &count), (Tab::News, "News and leaks"), (Tab::Graphics, "Graphics"), (Tab::Saves, "Saves"), (Tab::Shots, "Screenshots")]) {
                     acts.push(Act::Tab(t));
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2690,6 +2779,7 @@ impl App {
             match self.tab {
                 Tab::Installed => self.installed(ui, &mine, acts),
                 Tab::Saves => self.saves_tab(ui, &g, acts),
+                Tab::Shots => if !self.off_note(ui, "shots") { self.shot_grid(ui, Some(&g.id), acts) },
                 Tab::Browse => match profile.blocked {
                     Some(why) => note(ui, icon::SHIELD, accent_color(), why),
                     None => self.browse(ui, &profile, acts),
@@ -3671,7 +3761,21 @@ impl App {
             return;
         }
         let shown = match &self.dialog {
-            None | Some(Dialog::Surprise(_) | Dialog::Edit(_) | Dialog::Account | Dialog::Findable) => return,
+            None | Some(Dialog::Surprise(_) | Dialog::Edit(_) | Dialog::Account | Dialog::Findable | Dialog::Groups { .. } | Dialog::Group { .. } | Dialog::Shot { .. }) => return,
+            Some(Dialog::DropItem { id, name }) => modal("drop-item").show(ctx, |ui| {
+                ui.set_width(420.0);
+                ui.label(RichText::new(format!("Take {name} off this PC?")).font(title(21.0)));
+                ui.add(Label::new("This deletes the game's own folder, with any saves it keeps in there. You can get the game again from the store, but not those saves.").wrap());
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if button(ui, icon::DELETE, "Delete it", Kind::Danger).clicked() {
+                        acts.push(Act::DropItem(id.clone()));
+                    }
+                    if button(ui, "", "Keep it", Kind::Plain).clicked() {
+                        acts.push(Act::Close);
+                    }
+                });
+            }),
             Some(Dialog::WhatsNew) => modal("new").show(ctx, |ui| {
                 ui.set_width(480.0);
                 let notes = patch_notes();
@@ -3981,6 +4085,11 @@ impl eframe::App for App {
             View::Free => self.free_page(ui, &mut acts),
             View::Review => self.review_page(ui, &mut acts),
             View::Maker => self.maker_page(ui),
+            View::Shots => self.shots_page(ui, &mut acts),
+            View::Space => self.space_page(ui, &mut acts),
+            View::Shop => self.shop_page(ui, &mut acts),
+            #[cfg(feature = "dev")]
+            View::Stock => self.stock.show(ui, &self.net, &self.data, &mut acts),
             #[cfg(feature = "dev")]
             View::Switches => self.board.show(ui, &self.net, &mut acts),
             #[cfg(feature = "dev")]
@@ -4007,6 +4116,9 @@ impl eframe::App for App {
         self.desk.show(&ctx, &self.data, self.update.is_some());
         self.surprise_dialog(&ctx, &mut acts);
         self.edit_dialog(&ctx, &mut acts);
+        self.groups_dialog(&ctx, &mut acts);
+        self.group_dialog(&ctx, &mut acts);
+        self.shot_dialog(&ctx, &mut acts);
         self.toast(&ctx);
         self.place_web(&ctx, frame);
         self.pad_acts(&mut acts);
@@ -4223,7 +4335,11 @@ mod shots {
                             self.dialog = Some(Dialog::Edit(e));
                             self.act(ctx, Act::SaveEdit);
                         }
-                        Some(Dialog::WhatsNew) => {}
+                        Some(Dialog::WhatsNew | Dialog::Groups { .. } | Dialog::Shot { .. }) => {}
+                        Some(Dialog::DropItem { id, .. }) => self.act(ctx, Act::DropItem(id)),
+                        Some(Dialog::Group { old, name, games, .. }) => {
+                            self.act(ctx, Act::KeepGroup { old, name, games, stay: false });
+                        }
                         Some(Dialog::Restore { game, file, .. }) => self.act(ctx, Act::Restore(game, file)),
                         Some(Dialog::Account) => {}
                         Some(Dialog::Findable) => self.act(ctx, Act::Findable(true)),
@@ -4249,7 +4365,7 @@ mod shots {
                     "friends" => self.act(ctx, Act::Show(View::Friends)),
                     "system" => self.act(ctx, Act::Show(View::System)),
                     "tab" => {
-                        let tab = match arg.as_str() { "news" => Tab::News, "saves" => Tab::Saves, "installed" => Tab::Installed, _ => Tab::Graphics };
+                        let tab = match arg.as_str() { "news" => Tab::News, "saves" => Tab::Saves, "installed" => Tab::Installed, "shots" => Tab::Shots, _ => Tab::Graphics };
                         self.act(ctx, Act::Tab(tab));
                     }
                     "enter" => self.act(ctx, Act::Enter(Some(arg).filter(|a| !a.is_empty()))),
@@ -4269,6 +4385,30 @@ mod shots {
                     }
                     "review" => self.act(ctx, Act::Show(View::Review)),
                     "maker" => self.act(ctx, Act::Show(View::Maker)),
+                    "screens" => self.act(ctx, Act::Show(View::Shots)),
+                    "space" => self.act(ctx, Act::Show(View::Space)),
+                    "shop" => self.act(ctx, Act::Show(View::Shop)),
+                    #[cfg(feature = "dev")]
+                    "stock" => self.act(ctx, Act::Show(View::Stock)),
+                    #[cfg(feature = "dev")]
+                    "stock-do" => self.stock.test(ctx, &self.net, &self.data, &arg),
+                    // "Horror,steam:10,steam:20", or nothing for the window to make one in.
+                    "group" => {
+                        let mut all = arg.split(',').map(str::to_string);
+                        let name = all.next().unwrap_or_default();
+                        self.dialog = Some(Dialog::Group { old: None, name, games: all.collect(), sure: false });
+                    }
+                    "groups" => self.dialog = Some(Dialog::Groups { game: arg, name: String::new() }),
+                    "group-filter" => self.act(ctx, Act::Filter(Filter::Group(arg))),
+                    "shot" => {
+                        let s = self.more.shots.as_ref().unwrap()[arg.parse::<usize>().unwrap()].clone();
+                        self.dialog = Some(Dialog::Shot { file: s.file, game: None });
+                    }
+                    "get" | "drop-item" => {
+                        let list = self.more.shop.as_ref().unwrap().1.as_ref().unwrap();
+                        let i = list.iter().find(|i| i.name == arg).unwrap().clone();
+                        self.act(ctx, if step[0] == "get" { Act::GetItem(Box::new(i)) } else { Act::Ask(Dialog::DropItem { id: i.id, name: i.name }) });
+                    }
                     // "left,100,100,300,100" presses at the first spot and lets go at the last.
                     "mouse" => {
                         let (which, spots) = arg.split_once(',').unwrap();

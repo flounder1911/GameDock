@@ -31,6 +31,8 @@ impl App {
             Act::Link(url) if catalog::site_for(url).map_or(catalog::page_name(url).is_none(), |s| s.name != "Steam Workshop") => "sites",
             Act::Friends(ask) if !matches!(ask, Ask::Leave | Ask::Forget) => "friends",
             Act::LoadFree | Act::GetFree(_) => "free",
+            Act::LoadShop | Act::GetItem(_) => "shop",
+            Act::FindShots => "shots",
             Act::LoadNews(_) => "news",
             Act::Preset(_, Some(_)) => "presets",
             Act::BackUp(_) | Act::Restore(..) => "saves",
@@ -723,7 +725,7 @@ impl App {
                 _ if self.dialog.is_some() => {}
                 (Press::Play, View::Game(id)) => acts.push(Act::Play(id.clone())),
                 (Press::Previous | Press::Next, View::Game(_)) => {
-                    let tabs = [Tab::Browse, Tab::Installed, Tab::News, Tab::Graphics, Tab::Saves];
+                    let tabs = [Tab::Browse, Tab::Installed, Tab::News, Tab::Graphics, Tab::Saves, Tab::Shots];
                     let at = tabs.iter().position(|t| *t == self.tab).unwrap_or(0);
                     acts.push(Act::Tab(tabs[turn(at, tabs.len())]));
                 }

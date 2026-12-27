@@ -319,7 +319,7 @@ fn first(p: &Path) -> String {
 
 // ---------------------------------------------------------------- unpacking and checking
 
-fn unzip(file: &Path, to: &Path) -> Result<(), String> {
+pub fn unzip(file: &Path, to: &Path) -> Result<(), String> {
     let bad = |e: &dyn std::fmt::Display| format!("Couldn't open that archive. Try downloading it again. ({e})");
     let mut zip = zip::ZipArchive::new(File::open(file).map_err(|e| bad(&e))?).map_err(|e| bad(&e))?;
     for i in 0..zip.len() {
@@ -363,13 +363,13 @@ fn zip_has(file: &Path, name: &str) -> bool {
     File::open(file).ok().and_then(|f| zip::ZipArchive::new(f).ok()).is_some_and(|z| z.file_names().flatten().any(|n| n.eq_ignore_ascii_case(name)))
 }
 
-fn safe_relative(p: &Path) -> bool {
+pub fn safe_relative(p: &Path) -> bool {
     let normal = p.components().all(|c| matches!(c, Component::Normal(n) if !n.to_string_lossy().contains(':')));
     normal && p.components().next().is_some()
 }
 
 /// Every file under `dir`, as relative paths. Refuses links, which could point anywhere.
-fn files_in(dir: &Path) -> Result<Vec<PathBuf>, String> {
+pub fn files_in(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let mut out = Vec::new();
     let mut todo = vec![dir.to_path_buf()];
     while let Some(d) = todo.pop() {
@@ -390,7 +390,7 @@ fn files_in(dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(out)
 }
 
-fn antivirus(file: &Path) -> Result<Scan, String> {
+pub fn antivirus(file: &Path) -> Result<Scan, String> {
     let tool = env_path("ProgramFiles").join(r"Windows Defender\MpCmdRun.exe");
     let run = Command::new(tool)
         .args(["-Scan", "-ScanType", "3", "-DisableRemediation", "-File"])

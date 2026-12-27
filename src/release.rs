@@ -9,12 +9,12 @@ use super::*;
 use crate::switches::{FEATURES, Off, Switches};
 use serde_json::{Value, json};
 
-const API: &str = "https://api.github.com/repos/xxgamerbubbaxx/GameDock";
+pub(super) const API: &str = "https://api.github.com/repos/xxgamerbubbaxx/GameDock";
 /// GitHub fills in most of this form from the address.
 const NEW_KEY: &str = "https://github.com/settings/personal-access-tokens/new?name=GameDock%20release%20button&description=Lets%20GameDock%20Dev%20publish%20a%20build&target_name=xxgamerbubbaxx&expires_in=90&contents=write";
 /// GitHub's newer keys only work for your own projects, so people who help out need the older kind.
 const HELPER_KEY: &str = "https://github.com/settings/tokens/new?scopes=public_repo&description=GameDock%20Dev";
-const KEY_NAME: &str = "GameDock Dev release key";
+pub(super) const KEY_NAME: &str = "GameDock Dev release key";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Clone, Debug, PartialEq)]
@@ -290,7 +290,7 @@ fn source_of_this_build(data: &Path) -> Result<Source, String> {
 }
 
 /// One question to GitHub: the status and the answer. `body` holds the method and what to send.
-fn ask(net: &ureq::Agent, key: Option<&str>, url: &str, body: Option<(&str, Value)>) -> Result<(u16, Value), String> {
+pub(super) fn ask(net: &ureq::Agent, key: Option<&str>, url: &str, body: Option<(&str, Value)>) -> Result<(u16, Value), String> {
     let lost = |_| "Couldn't reach GitHub. Check your internet connection and try again.".to_string();
     let sign = |k: &str| format!("Bearer {k}");
     let answer = match body {
@@ -299,6 +299,10 @@ fn ask(net: &ureq::Agent, key: Option<&str>, url: &str, body: Option<(&str, Valu
             if let Some(k) = key {
                 r = r.header("Authorization", sign(k));
             }
+            r.config().http_status_as_error(false).build().call()
+        }
+        Some(("DELETE", _)) => {
+            let r = net.delete(url).header("Accept", "application/vnd.github+json").header("Authorization", sign(key.unwrap_or_default()));
             r.config().http_status_as_error(false).build().call()
         }
         Some((method, v)) => {
@@ -326,6 +330,11 @@ fn refused(status: u16, v: &Value) -> String {
         403 | 404 => "This key isn't allowed to change GameDock. If you were invited to help, accept the invitation on GitHub first. Otherwise make a new key for the GameDock repository, with Contents set to Read and write.".into(),
         _ => format!("GitHub said no: {} (error {status}). Nothing was released.", v["message"].as_str().unwrap_or("no reason given")),
     }
+}
+
+/// The same, for things that aren't a release.
+pub(super) fn person_says_no(status: u16, v: &Value) -> String {
+    refused(status, v).replace("released", "changed")
 }
 
 /// Puts the code on GitHub as one upload. Returns the upload's id. Nothing changes until the last step.
@@ -546,7 +555,7 @@ impl Board {
 }
 
 /// A small list on GitHub and the file's id, which is needed to change it. None when there is none yet.
-fn read_list(net: &ureq::Agent, api: &str, key: Option<&str>, file: &str) -> Result<Option<(String, Option<String>)>, String> {
+pub(super) fn read_list(net: &ureq::Agent, api: &str, key: Option<&str>, file: &str) -> Result<Option<(String, Option<String>)>, String> {
     let (status, v) = ask(net, key, &format!("{api}/contents/{file}?ref=switches"), None)?;
     match status {
         200 => {
@@ -562,7 +571,7 @@ const UNREADABLE: &str = "The list on GitHub can't be read. Ask Claude to look a
 
 /// Puts a list on GitHub. The lists have a branch of their own, so this never starts a release or
 /// gets in the way of one.
-fn keep_list(net: &ureq::Agent, api: &str, key: &str, file: &str, text: &str, id: Option<String>, message: &str) -> Result<(), String> {
+pub(super) fn keep_list(net: &ureq::Agent, api: &str, key: &str, file: &str, text: &str, id: Option<String>, message: &str) -> Result<(), String> {
     let get = |path: &str| ask(net, Some(key), &format!("{api}{path}"), None);
     let send = |method: &str, path: &str, v: Value| -> Result<Value, String> {
         let (status, v) = ask(net, Some(key), &format!("{api}{path}"), Some((method, v)))?;
@@ -796,7 +805,7 @@ impl Crowd {
 }
 
 /// The key lives in Windows' own password store.
-mod key {
+pub(super) mod key {
     use windows_sys::Win32::Security::Credentials::{CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW, CredWriteW};
 
     fn wide(s: &str) -> Vec<u16> {
@@ -836,12 +845,12 @@ mod key {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Read, Write};
 
     /// A pretend GitHub on this PC. `replies` maps "METHOD /path" to a status and an answer.
-    fn pretend(replies: Vec<(&'static str, u16, Value)>) -> (String, Arc<Mutex<Vec<(String, Value)>>>) {
+    pub fn pretend(replies: Vec<(&'static str, u16, Value)>) -> (String, Arc<Mutex<Vec<(String, Value)>>>) {
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let (url, log) = (format!("http://{}", server.local_addr().unwrap()), Arc::new(Mutex::new(vec![])));
         let seen = log.clone();
@@ -865,7 +874,7 @@ mod tests {
                 let mut body = vec![0; size];
                 from.read_exact(&mut body).unwrap();
                 let what = first.rsplit_once(' ').unwrap().0.to_string();
-                seen.lock().unwrap().push((what.clone(), serde_json::from_slice(&body).unwrap_or(Value::Null)));
+                seen.lock().unwrap().push((what.clone(), serde_json::from_slice(&body).unwrap_or(if size > 0 { json!(size) } else { Value::Null })));
                 let (status, answer) = match replies.iter().find(|r| r.0 == what) {
                     Some(r) if signed => (r.1, r.2.to_string()),
                     Some(_) => (401, "{}".into()),

@@ -49,14 +49,15 @@ pub fn default_data_dir() -> PathBuf {
     env_path("LOCALAPPDATA").join("GameDock")
 }
 
-/// The real Documents folder, which OneDrive often moves.
-pub fn documents() -> PathBuf {
+/// One of the person's own folders, which OneDrive often moves.
+pub fn shell_folder(name: &str) -> Option<PathBuf> {
     let key = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders";
-    winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
-        .open_subkey(key)
-        .and_then(|k| k.get_value::<String, _>("Personal"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| env_path("USERPROFILE").join("Documents"))
+    let path = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).open_subkey(key).and_then(|k| k.get_value::<String, _>(name));
+    path.ok().map(PathBuf::from).filter(|p| p.is_absolute())
+}
+
+pub fn documents() -> PathBuf {
+    shell_folder("Personal").unwrap_or_else(|| env_path("USERPROFILE").join("Documents"))
 }
 
 // ---------------------------------------------------------------- saved state
@@ -92,8 +93,21 @@ pub struct State {
     pub no_intro: bool,
     /// Whether others may find this person by name. None until they have been asked.
     pub find: Option<bool>,
+    /// The person's own collections.
+    pub groups: Vec<Group>,
+    /// More folders with screenshots.
+    pub shot_dirs: Vec<PathBuf>,
+    /// What came from GameDock's own store, by its id there.
+    pub shop: HashMap<String, crate::shop::Got>,
     /// Set once this PC is part of a GameDock account. Then `friends_key` is that account's key too.
     pub account: Option<crate::account::Account>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Group {
+    pub name: String,
+    pub games: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

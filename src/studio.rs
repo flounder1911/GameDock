@@ -1,11 +1,12 @@
 //! The screens for making and playing your own games. The rules are in maker.rs.
 
 use crate::look::*;
-use crate::maker::{self, Event, HEIGHT, HEROES, Level, MOST_LEVELS, Made, Moves, Run, STEP, State, Style, TILES, Tile, WIDTHS, WORLDS};
+use crate::maker::{self, BOSS_HEALTH, Event, HATS, HEIGHT, HEROES, Level, MOST_LEVELS, Made, Moves, Run, STEP, State, Style, TILES, Tile, WIDTHS, WORLDS};
 use eframe::egui::*;
 use std::path::Path;
 
-const WORLD_NAMES: [&str; WORLDS] = ["Meadow", "Night", "Desert", "Ice", "Candy", "Cave"];
+const WORLD_NAMES: [&str; WORLDS] = ["Meadow", "Night", "Desert", "Ice", "Candy", "Cave", "Space", "Jungle", "Lava"];
+const HAT_NAMES: [&str; HATS] = ["No hat", "Cap", "Crown", "Top hat", "Bow", "Antenna"];
 /// Sky at the top and bottom, hills, ground, and what grows on the ground.
 const WORLD: [[Color32; 5]; WORLDS] = {
     const fn c(v: u32) -> Color32 {
@@ -18,6 +19,9 @@ const WORLD: [[Color32; 5]; WORLDS] = {
         [c(0x8EC9E8), c(0xF0FAFF), c(0xBFE0EE), c(0x6E9FBF), c(0xF4FBFF)],
         [c(0xF7A6C8), c(0xFFE3EE), c(0xF2C0DA), c(0xA8577E), c(0xFF7BAC)],
         [c(0x17151C), c(0x2C2833), c(0x231F29), c(0x574E5F), c(0x7C7187)],
+        [c(0x05060F), c(0x1B1440), c(0x2A1F5C), c(0x5A5F78), c(0xB9C0D8)],
+        [c(0x2E8B7A), c(0xBFE8C2), c(0x3F9A5E), c(0x6B4A2F), c(0x2FA84F)],
+        [c(0x2A0D12), c(0x7A2A1C), c(0x4A171A), c(0x3A2A30), c(0xF0642B)],
     ]
 };
 const HERO: [Color32; HEROES] = [
@@ -171,6 +175,11 @@ impl Play {
                     self.say = (format!("Collect {} first", crate::core::plural(left, "more coin")), 1.0);
                     continue;
                 }
+                Event::BossFirst => {
+                    self.say = ("Beat the boss first".into(), 1.0);
+                    continue;
+                }
+                Event::Hit => (Color32::from_rgb(255, 150, 60), 16, 7.0),
             };
             for i in 0..many {
                 let way = i as f32 / many as f32 * std::f32::consts::TAU + x;
@@ -222,9 +231,12 @@ impl Studio {
                 maker::save(data, &mut g).unwrap();
                 self.screen = Screen::Edit(Box::new(Edit::new(g, 0)));
             }
+            "level" => if let Screen::Edit(e) = &mut self.screen { e.level = more.parse().unwrap() },
+            "hat" => if let Screen::Edit(e) = &mut self.screen { e.game.hat = more.parse().unwrap() },
+            "limit" => if let Screen::Edit(e) = &mut self.screen { e.game.limit = more.parse().unwrap() },
             "world" => if let Screen::Edit(e) = &mut self.screen { e.game.world = more.parse().unwrap() },
             "play" => self.screen = match std::mem::take(&mut self.screen) {
-                Screen::Edit(e) => Screen::Play(Box::new(Play::new(e.game, 0, more == "try"))),
+                Screen::Edit(e) => Screen::Play(Box::new(Play::new(e.game, e.level, more == "try"))),
                 s => s,
             },
             "win" => if let Screen::Play(p) = &mut self.screen { p.run.state = State::Won },
@@ -478,7 +490,10 @@ fn edit(ui: &mut Ui, e: &mut Edit, data: &Path, told: &mut Told) -> Next {
     // The pieces to draw with, below the level.
     let (cell, gap) = (42.0, 5.0);
     let row = (((left.width() + gap) / (cell + gap)).floor() as usize).max(1);
-    let rows = (TILES.len() + 1).div_ceil(row);
+    let style = e.game.style;
+    let pieces: Vec<(Tile, &str, &str)> = std::iter::once((Tile::Empty, "Eraser", "Takes a piece away. The right mouse button always erases."))
+        .chain(TILES.iter().filter(|t| t.0.fits(style)).map(|t| (t.0, t.2, t.3))).collect();
+    let rows = pieces.len().div_ceil(row);
     let tools = rows as f32 * (cell + gap) + 26.0;
     let map = 30.0;
     let size = ((left.height() - tools - map - 12.0) / HEIGHT as f32).clamp(12.0, 46.0).floor();
@@ -569,7 +584,7 @@ fn edit(ui: &mut Ui, e: &mut Edit, data: &Path, told: &mut Told) -> Next {
         for y in 0..HEIGHT {
             let color = match level.at(x, y) {
                 Tile::Empty => continue,
-                Tile::Ground | Tile::Platform | Tile::Door => dim_color(),
+                Tile::Ground | Tile::Platform | Tile::Door | Tile::Mover | Tile::Lift => dim_color(),
                 Tile::Start => HERO[e.game.hero as usize],
                 Tile::Goal => GOOD,
                 Tile::Coin | Tile::Key => GOLD,
@@ -588,8 +603,7 @@ fn edit(ui: &mut Ui, e: &mut Edit, data: &Path, told: &mut Told) -> Next {
     }
 
     let top = strip.bottom() + 8.0;
-    let pieces = std::iter::once((Tile::Empty, "Eraser", "Takes a piece away. The right mouse button always erases.")).chain(TILES.iter().map(|t| (t.0, t.2, t.3)));
-    for (i, (tile, name, _)) in pieces.clone().enumerate() {
+    for (i, (tile, name, _)) in pieces.iter().copied().enumerate() {
         let r = Rect::from_min_size(pos2(left.left() + (i % row) as f32 * (cell + gap), top + (i / row) as f32 * (cell + gap)), Vec2::splat(cell));
         let resp = ui.interact(r, Id::unique(("piece", i)), Sense::click());
         let on = e.tile == tile;
@@ -606,7 +620,7 @@ fn edit(ui: &mut Ui, e: &mut Edit, data: &Path, told: &mut Told) -> Next {
             e.tile = tile;
         }
     }
-    if let Some((_, name, about)) = pieces.clone().find(|p| p.0 == e.tile) {
+    if let Some((_, name, about)) = pieces.iter().find(|p| p.0 == e.tile) {
         let text = clipped(ui.painter(), &format!("{name}: {about}"), body(13.0), dim_color(), left.width(), 1);
         ui.painter().galley(pos2(left.left(), top + rows as f32 * (cell + gap)), text, dim_color());
     }
@@ -687,8 +701,13 @@ fn settings(ui: &mut Ui, e: &mut Edit) -> bool {
     });
     head(ui, "PLAYER");
     swatches(ui, "hero", &mut g.hero, HEROES, |p, r, n| {
-        hero(p, r.center(), r.width() * 0.62, HERO[n], 1.0, 0.0);
+        hero(p, r.center(), r.width() * 0.62, HERO[n], 0, 1.0, 0.0);
         ["Red", "Blue", "Green", "Yellow", "Purple", "White"][n]
+    });
+    let color = HERO[g.hero as usize];
+    swatches(ui, "hat", &mut g.hat, HATS, |p, r, n| {
+        hero(p, r.center() + vec2(0.0, 4.0), r.width() * 0.5, color, n as u8, 1.0, 0.0);
+        HAT_NAMES[n]
     });
     head(ui, "SPEED");
     ui.horizontal(|ui| {
@@ -710,6 +729,13 @@ fn settings(ui: &mut Ui, e: &mut Edit) -> bool {
             g.lives = n;
         }
     });
+    head(ui, "TIME FOR EACH LEVEL");
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        if let Some(n) = choice(ui, g.limit, &[(0, "No limit"), (30, "0:30"), (60, "1:00"), (120, "2:00")]) {
+            g.limit = n;
+        }
+    });
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         if switch(ui, g.all_coins, "Collect every coin to finish") {
@@ -725,9 +751,10 @@ fn settings(ui: &mut Ui, e: &mut Edit) -> bool {
 }
 
 fn swatches(ui: &mut Ui, id: &str, now: &mut u8, many: usize, paint: impl Fn(&Painter, Rect, usize) -> &'static str) {
-    ui.horizontal(|ui| {
+    for first in (0..many).step_by(6) {
+      ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        for n in 0..many {
+        for n in first..(first + 6).min(many) {
             let (r, resp) = ui.push_id((id, n), |ui| ui.allocate_exact_size(Vec2::splat(34.0), Sense::click())).inner;
             ui.painter().rect_filled(r, 6.0, card_color());
             let name = paint(ui.painter(), r, n);
@@ -739,7 +766,8 @@ fn swatches(ui: &mut Ui, id: &str, now: &mut u8, many: usize, paint: impl Fn(&Pa
                 *now = n as u8;
             }
         }
-    });
+      });
+    }
 }
 
 // -------------------------------------------------------------------------- playing
@@ -813,14 +841,34 @@ fn play(ui: &mut Ui, p: &mut Play, data: &Path, pad: Option<Moves>, told: &mut T
     let time = p.spent + p.run.time;
     scene(&painter, canvas, &p.run.level, &p.game, p.cam, size, time, false);
     let at = |x: f32, y: f32| pos2(canvas.left() + (x - p.cam) * size, canvas.top() + y * size);
+    for m in &p.run.rides {
+        for n in 0..m.long {
+            let kind = if m.up { Tile::Lift } else { Tile::Mover };
+            piece(&painter, kind, Rect::from_min_size(at(m.x + n as f32, m.y), Vec2::splat(size)), &p.game, time, false);
+        }
+    }
     for f in &p.run.foes {
-        piece(&painter, f.kind, Rect::from_center_size(at(f.x, f.y), Vec2::splat(size)), &p.game, time, f.way > 0.0);
+        if f.kind != Tile::Boss {
+            piece(&painter, f.kind, Rect::from_center_size(at(f.x, f.y), Vec2::splat(size)), &p.game, time, f.way > 0.0);
+            continue;
+        }
+        // Flickers while it is dazed and can't hurt anyone.
+        if f.dazed == 0.0 || (time * 14.0) as i32 % 2 == 0 {
+            piece(&painter, f.kind, Rect::from_center_size(at(f.x, f.y), Vec2::splat(size * 1.85)), &p.game, time, f.way > 0.0);
+        }
+        for n in 0..BOSS_HEALTH {
+            let spot = at(f.x, f.y) + vec2((n as f32 - 1.0) * size * 0.45, -size * 1.25);
+            painter.circle_filled(spot, size * 0.17, Color32::from_black_alpha(150));
+            if n < f.health {
+                painter.circle_filled(spot, size * 0.12, Color32::from_rgb(240, 70, 90));
+            }
+        }
     }
     let blink = p.run.safe > 0.0 && (p.run.time * 12.0) as i32 % 2 == 0;
     if p.run.state != State::Over && !blink {
         let stretch = if p.game.style == Style::Jump { (p.run.vy * 0.012).clamp(-0.14, 0.14) } else { 0.0 };
         let step = if p.run.vx.abs() + if p.game.style == Style::Explore { p.run.vy.abs() } else { 0.0 } > 0.5 { (time * 16.0).sin() * 0.06 } else { 0.0 };
-        hero(&painter, at(p.run.x, p.run.y), size * 0.8, HERO[p.game.hero as usize], p.run.facing, stretch.abs() + step);
+        hero(&painter, at(p.run.x, p.run.y), size * 0.8, HERO[p.game.hero as usize], p.game.hat, p.run.facing, stretch.abs() + step);
     }
     for b in &p.bits {
         painter.circle_filled(at(b.x, b.y), size * 0.1 * (b.left * 2.0), b.color);
@@ -845,10 +893,13 @@ fn play(ui: &mut Ui, p: &mut Play, data: &Path, pad: Option<Moves>, told: &mut T
     if p.run.keys > 0 {
         show(Tile::Key, p.run.keys.to_string());
     }
-    let g = painter.layout_no_wrap(clock(time), bold(17.0), Color32::WHITE);
+    // With a limit it counts down, and turns red near the end.
+    let left = p.run.limit - p.run.time;
+    let (text, color) = if p.run.limit > 0.0 { (format!("{} left", clock(left.max(0.0))), if left < 10.0 { Color32::from_rgb(255, 120, 110) } else { Color32::WHITE }) } else { (clock(time), Color32::WHITE) };
+    let g = painter.layout_no_wrap(text, bold(17.0), color);
     let back = Rect::from_min_size(pos2(canvas.right() - g.size().x - 32.0, y - 14.0), vec2(g.size().x + 24.0, 28.0));
     painter.rect_filled(back, 14.0, Color32::from_black_alpha(130));
-    painter.galley(pos2(back.left() + 12.0, y - g.size().y / 2.0), g, Color32::WHITE);
+    painter.galley(pos2(back.left() + 12.0, y - g.size().y / 2.0), g, color);
 
     let help = if p.game.style == Style::Jump { "Arrow keys or A D to move  ·  Space to jump  ·  P pause  ·  R restart  ·  Esc leave" } else { "Arrow keys or W A S D to move  ·  P pause  ·  R restart  ·  Esc leave" };
     let help = clipped(ui.painter(), help, body(13.0), dim_color(), area.width(), 1);
@@ -862,7 +913,7 @@ fn play(ui: &mut Ui, p: &mut Play, data: &Path, pad: Option<Moves>, told: &mut T
             Some((if p.record { "New best time!" } else { "You made it!" }.to_string(), format!("{}{coins}", clock(time)), "Play again"))
         }
         State::Won => Some((format!("Level {} done", p.level + 1), clock(time), "Next level")),
-        State::Over => Some(("Game over".to_string(), format!("You got to {}", clock(time)), "Try again")),
+        State::Over => Some((if p.run.too_late() { "Time's up" } else { "Game over" }.to_string(), format!("You got to {}", clock(time)), "Try again")),
     };
     if let Some((head, about, yes)) = over {
         painter.rect_filled(canvas, 4.0, Color32::from_black_alpha(if p.paused { 150 } else { (p.ended * 400.0).min(150.0) as u8 }));
@@ -931,6 +982,12 @@ fn scene(p: &Painter, area: Rect, level: &Level, g: &Made, cam: f32, size: f32, 
                     }
                 }
                 Tile::Start | Tile::Walker | Tile::Bat | Tile::Ghost if !whole => {}
+                // Drawn as big as it is in the game, standing on its square.
+                Tile::Boss => {
+                    let big = size * 1.85;
+                    let c = if g.style == Style::Jump { pos2(r.center().x, r.bottom() - big / 2.0) } else { r.center() };
+                    piece(p, t, Rect::from_center_size(c, Vec2::splat(big)), g, time, false);
+                }
                 _ => piece(p, t, r, g, time + x as f32 * 0.3, false),
             }
         }
@@ -964,6 +1021,34 @@ fn piece(p: &Painter, tile: Tile, r: Rect, g: &Made, time: f32, right: bool) {
         Tile::Platform => {
             block(0.0, 0.0, 1.0, 0.3, 0.08, Color32::from_rgb(196, 142, 84));
             block(0.0, 0.2, 1.0, 0.3, 0.0, Color32::from_rgb(140, 95, 52));
+        }
+        Tile::Mover | Tile::Lift => {
+            block(0.0, 0.0, 1.0, 0.32, 0.08, Color32::from_rgb(96, 128, 190));
+            block(0.0, 0.22, 1.0, 0.32, 0.0, Color32::from_rgb(62, 86, 140));
+            let mark = Color32::from_rgb(214, 228, 255);
+            if tile == Tile::Mover {
+                shape(&[(0.36, 0.05), (0.36, 0.19), (0.2, 0.12)], mark);
+                shape(&[(0.64, 0.05), (0.64, 0.19), (0.8, 0.12)], mark);
+            } else {
+                shape(&[(0.24, 0.17), (0.44, 0.17), (0.34, 0.04)], mark);
+                shape(&[(0.56, 0.05), (0.76, 0.05), (0.66, 0.18)], mark);
+            }
+        }
+        Tile::Boss => {
+            let step = (time * 9.0).sin() * 0.03;
+            let skin = Color32::from_rgb(196, 58, 62);
+            block(0.16, 0.86 + step, 0.4, 0.99, 0.05, DARK);
+            block(0.6, 0.86 - step, 0.84, 0.99, 0.05, DARK);
+            shape(&[(0.1, 0.34), (0.04, 0.0), (0.34, 0.2)], Color32::from_rgb(240, 226, 196));
+            shape(&[(0.9, 0.34), (0.96, 0.0), (0.66, 0.2)], Color32::from_rgb(240, 226, 196));
+            block(0.06, 0.16, 0.94, 0.9, 0.22, skin);
+            block(0.2, 0.62, 0.8, 0.84, 0.1, Color32::from_rgb(150, 38, 46));
+            eyes(0.44, 0.11);
+            shape(&[(0.2, 0.26), (0.46, 0.36), (0.46, 0.41), (0.2, 0.33)], DARK);
+            shape(&[(0.8, 0.26), (0.54, 0.36), (0.54, 0.41), (0.8, 0.33)], DARK);
+            for x in [0.28, 0.44, 0.6] {
+                shape(&[(x, 0.64), (x + 0.12, 0.64), (x + 0.06, 0.75)], Color32::WHITE);
+            }
         }
         Tile::Spikes => {
             for n in 0..3 {
@@ -1044,11 +1129,11 @@ fn piece(p: &Painter, tile: Tile, r: Rect, g: &Made, time: f32, right: bool) {
             }
             eyes(0.44 + up, 0.09);
         }
-        Tile::Start => hero(p, c, s * 0.8, HERO[g.hero as usize % HEROES], 1.0, 0.0),
+        Tile::Start => hero(p, c, s * 0.8, HERO[g.hero as usize % HEROES], g.hat, 1.0, 0.0),
     }
 }
 
-fn hero(p: &Painter, c: Pos2, s: f32, color: Color32, facing: f32, stretch: f32) {
+fn hero(p: &Painter, c: Pos2, s: f32, color: Color32, hat: u8, facing: f32, stretch: f32) {
     let (w, h) = (s * 0.84 * (1.0 - stretch), s * (1.06 + stretch));
     let body = Rect::from_center_size(c, vec2(w, h));
     for x in [-0.22, 0.22] {
@@ -1060,6 +1145,45 @@ fn hero(p: &Painter, c: Pos2, s: f32, color: Color32, facing: f32, stretch: f32)
         let eye = c + vec2((x + 0.1) * s * facing, -h * 0.12);
         p.circle_filled(eye, s * 0.12, Color32::WHITE);
         p.circle_filled(eye + vec2(facing * s * 0.04, 0.0), s * 0.06, DARK);
+    }
+    // Hats sit on the top edge. `x` points the way the player looks.
+    let top = c - vec2(0.0, h / 2.0);
+    let at = |x: f32, y: f32| top + vec2(x * s * facing, y * s);
+    let block = |x0: f32, y0: f32, x1: f32, y1: f32, color: Color32| {
+        p.rect_filled(Rect::from_two_pos(at(x0, y0), at(x1, y1)), s * 0.04, color);
+    };
+    let shape = |points: &[(f32, f32)], color: Color32| {
+        p.add(Shape::convex_polygon(points.iter().map(|(x, y)| at(*x, *y)).collect(), color, Stroke::NONE));
+    };
+    match hat {
+        1 => {
+            block(-0.36, -0.12, 0.34, 0.1, Color32::from_rgb(40, 90, 190));
+            block(0.1, 0.02, 0.62, 0.1, Color32::from_rgb(28, 66, 150));
+        }
+        2 => {
+            block(-0.3, -0.08, 0.3, 0.06, GOLD);
+            for x in [-0.3, -0.1, 0.1] {
+                shape(&[(x, -0.06), (x + 0.2, -0.06), (x + 0.1, -0.28)], GOLD);
+            }
+        }
+        3 => {
+            block(-0.42, -0.03, 0.42, 0.06, DARK);
+            block(-0.26, -0.42, 0.26, 0.0, DARK);
+            block(-0.26, -0.12, 0.26, -0.04, Color32::from_rgb(200, 60, 60));
+        }
+        4 => {
+            let pink = Color32::from_rgb(255, 110, 170);
+            shape(&[(-0.2, -0.02), (-0.46, -0.2), (-0.46, 0.14)], pink);
+            shape(&[(-0.2, -0.02), (0.06, -0.2), (0.06, 0.14)], pink);
+            p.circle_filled(at(-0.2, -0.02), s * 0.08, Color32::from_rgb(220, 70, 130));
+        }
+        5 => {
+            for x in [-0.18, 0.18] {
+                p.line_segment([at(x, 0.04), at(x * 1.5, -0.26)], Stroke::new((s * 0.06).max(1.0), DARK));
+                p.circle_filled(at(x * 1.5, -0.28), s * 0.09, Color32::from_rgb(120, 230, 120));
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1084,6 +1208,7 @@ mod tests {
     #[test]
     fn levels_follow_each_other() {
         let mut g = maker::starter(Style::Jump);
+        g.levels.truncate(1);
         g.levels.push(Level::blank(Style::Jump, 30));
         let mut p = Play::new(g, 0, false);
         assert!(p.whole && !p.last());

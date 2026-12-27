@@ -34,12 +34,18 @@ pub enum Tile {
     Ghost,
     Start,
     Goal,
+    /// Platforms that move from side to side, and up and down. Only in jump games.
+    Mover,
+    Lift,
+    Boss,
 }
 
 /// Every piece: how it is written in a saved game, its name, and what it does.
-pub const TILES: [(Tile, char, &str, &str); 14] = [
+pub const TILES: [(Tile, char, &str, &str); 17] = [
     (Tile::Ground, '#', "Ground", "Solid. Nothing gets through."),
     (Tile::Platform, '=', "Platform", "Jump up through it and stand on top. Hold down to drop."),
+    (Tile::Mover, 'm', "Moving platform", "Goes from side to side and takes you along. Draw a few in a row for a longer one."),
+    (Tile::Lift, 'l', "Lift", "Goes up and down and takes you along. Draw a few in a row for a longer one."),
     (Tile::Spikes, '^', "Spikes", "Costs a life."),
     (Tile::Coin, 'o', "Coin", "Something to collect."),
     (Tile::Key, 'k', "Key", "Opens one door."),
@@ -50,6 +56,7 @@ pub const TILES: [(Tile, char, &str, &str); 14] = [
     (Tile::Walker, 'w', "Walker", "Walks back and forth. Jump on it to beat it."),
     (Tile::Bat, 'b', "Bat", "Flies back and forth."),
     (Tile::Ghost, 'g', "Ghost", "Follows you slowly, even through walls."),
+    (Tile::Boss, 'B', "Boss", "Big, and comes after you. Hit it 3 times to open the finish: jump on it, or in an explore game run into it right after a spring."),
     (Tile::Start, 'P', "Start", "Where you begin. Every level has one."),
     (Tile::Goal, 'G', "Finish", "Reach it to win the level."),
 ];
@@ -57,6 +64,10 @@ pub const TILES: [(Tile, char, &str, &str); 14] = [
 impl Tile {
     fn from(c: char) -> Tile {
         TILES.iter().find(|t| t.1 == c).map_or(Tile::Empty, |t| t.0)
+    }
+    /// Whether this piece does something in this kind of game.
+    pub fn fits(self, style: Style) -> bool {
+        style == Style::Jump || !matches!(self, Tile::Mover | Tile::Lift)
     }
     fn letter(self) -> char {
         TILES.iter().find(|t| t.0 == self).map_or('.', |t| t.1)
@@ -192,6 +203,9 @@ pub struct Made {
     pub lives: u8,
     /// The finish only opens when every coin is collected.
     pub all_coins: bool,
+    /// Seconds to finish a level in. 0 means take your time.
+    pub limit: u16,
+    pub hat: u8,
     pub levels: Vec<Level>,
     /// Came from someone else.
     pub received: bool,
@@ -203,13 +217,14 @@ impl Default for Made {
     fn default() -> Made {
         Made {
             id: String::new(), name: "My game".into(), by: String::new(), style: Style::Jump, world: 0, hero: 0, speed: 1, jump: 1, lives: 3,
-            all_coins: false, levels: vec![], received: false, best: None,
+            all_coins: false, limit: 0, hat: 0, levels: vec![], received: false, best: None,
         }
     }
 }
 
-pub const WORLDS: usize = 6;
+pub const WORLDS: usize = 9;
 pub const HEROES: usize = 6;
+pub const HATS: usize = 6;
 
 impl Made {
     /// Keeps a game from elsewhere within what the app can show and play.
@@ -221,6 +236,7 @@ impl Made {
         }
         (self.world, self.hero) = (self.world.min(WORLDS as u8 - 1), self.hero.min(HEROES as u8 - 1));
         (self.speed, self.jump, self.lives) = (self.speed.min(2), self.jump.min(2), self.lives.clamp(1, 9));
+        (self.hat, self.limit) = (self.hat.min(HATS as u8 - 1), self.limit.min(600));
         self.best = self.best.filter(|b| b.is_finite() && *b > 0.0);
         self.levels.truncate(MOST_LEVELS);
         if self.levels.is_empty() {
@@ -307,6 +323,21 @@ pub fn starter(style: Style) -> Made {
             "..P..................w.c.........^..s..###...G",
             "##############..################################",
             "##############..################################",
+        ]), level([
+            "............................................",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "....................o.o",
+            "",
+            "...............o",
+            "...........................................#",
+            "..............mmm.....####.................#",
+            "..P.......................c......B.......G.#",
+            "########................####################",
+            "########................####################",
         ])],
         Style::Explore => vec![level([
             "##############################",
@@ -356,6 +387,10 @@ pub enum Event {
     Jump,
     /// At the finish without every coin.
     NotYet,
+    /// At the finish while a boss is still there.
+    BossFirst,
+    /// The boss was hit but isn't beaten yet.
+    Hit,
 }
 
 #[derive(Clone, Debug)]
@@ -365,6 +400,25 @@ pub struct Foe {
     pub y: f32,
     pub way: f32,
     fall: f32,
+    home: (f32, f32),
+    /// Only a boss has these: hits left, seconds it is dazed, and seconds until it jumps.
+    pub health: u8,
+    pub dazed: f32,
+    hop: f32,
+}
+
+pub const BOSS_HEALTH: u8 = 3;
+/// Half the size of a boss.
+const BIG: f32 = 0.9;
+
+/// A platform that moves. `x` is its left end and `y` its top.
+#[derive(Clone, Debug)]
+pub struct Ride {
+    pub x: f32,
+    pub y: f32,
+    pub long: usize,
+    pub up: bool,
+    way: f32,
     home: (f32, f32),
 }
 
@@ -385,7 +439,12 @@ pub struct Run {
     pub total: usize,
     pub keys: usize,
     all_coins: bool,
+    /// Seconds allowed for this level. 0 means there is no limit.
+    pub limit: f32,
     pub foes: Vec<Foe>,
+    pub rides: Vec<Ride>,
+    /// The moving platform under the player.
+    riding: Option<usize>,
     back: (f32, f32),
     pub state: State,
     pub time: f32,
@@ -418,13 +477,27 @@ impl Run {
         let mut r = Run {
             style: game.style, x: start.0, y: start.1, vx: 0.0, vy: 0.0, facing: 1.0, grounded: false,
             speed: [5.0, 7.0, 9.5][game.speed.min(2) as usize], leap: rise([2.4, 3.4, 4.6][game.jump.min(2) as usize]),
-            lives, coins: 0, total: level.count(Tile::Coin), keys: 0, all_coins: game.all_coins, foes: vec![], back: start, state: State::Playing,
+            lives, coins: 0, total: level.count(Tile::Coin), keys: 0, all_coins: game.all_coins, limit: game.limit as f32, foes: vec![], rides: vec![], riding: None, back: start, state: State::Playing,
             time: 0.0, safe: 0.0, boost: 0.0, coyote: 0.0, wish: 0.0, held: true, jumped: false, events: vec![], level,
         };
         for (x, y, t) in r.level.clone().places() {
-            if matches!(t, Tile::Walker | Tile::Bat | Tile::Ghost) {
-                let (fx, fy) = middle(x, y);
-                r.foes.push(Foe { kind: t, x: fx, y: fy, way: -1.0, fall: 0.0, home: (fx, fy) });
+            if matches!(t, Tile::Walker | Tile::Bat | Tile::Ghost | Tile::Boss) {
+                let (fx, mut fy) = middle(x, y);
+                if t == Tile::Boss && game.style == Style::Jump {
+                    // Its feet are on the square it was drawn on.
+                    fy = y as f32 + 1.0 - BIG - GAP;
+                }
+                r.foes.push(Foe { kind: t, x: fx, y: fy, way: -1.0, fall: 0.0, home: (fx, fy), health: BOSS_HEALTH, dazed: 0.0, hop: 2.0 });
+                r.level.put(x, y, Tile::Empty);
+            } else if matches!(t, Tile::Mover | Tile::Lift) {
+                let up = t == Tile::Lift;
+                // Pieces drawn side by side are one long platform. They arrive row by row, left to right.
+                let joins = |m: &Ride| m.up == up && m.y == y as f32 && m.x + m.long as f32 == x as f32;
+                match r.rides.last_mut().filter(|m| joins(m)) {
+                    _ if game.style != Style::Jump => {}
+                    Some(m) => m.long += 1,
+                    None => r.rides.push(Ride { x: x as f32, y: y as f32, long: 1, up, way: 1.0, home: (x as f32, y as f32) }),
+                }
                 r.level.put(x, y, Tile::Empty);
             } else if t == Tile::Start {
                 r.level.put(x, y, Tile::Empty);
@@ -475,6 +548,11 @@ impl Run {
             return;
         }
         self.time += STEP;
+        if self.limit > 0.0 && self.time >= self.limit {
+            self.state = State::Over;
+            return;
+        }
+        self.move_rides();
         for t in [&mut self.safe, &mut self.boost, &mut self.coyote, &mut self.wish] {
             *t = (*t - STEP).max(0.0);
         }
@@ -513,6 +591,29 @@ impl Run {
         }
     }
 
+    /// Whether time ran out, so the end can say so.
+    pub fn too_late(&self) -> bool {
+        self.state == State::Over && self.limit > 0.0 && self.time >= self.limit
+    }
+
+    fn move_rides(&mut self) {
+        for i in 0..self.rides.len() {
+            let m = &self.rides[i];
+            let (dx, dy) = if m.up { (0.0, -m.way * 2.0 * STEP) } else { (m.way * 2.4 * STEP, 0.0) };
+            let half = m.long as f32 / 2.0;
+            let far = (m.x + dx - m.home.0).abs().max((m.y + dy - m.home.1).abs()) > 3.0;
+            if far || self.blocked(m.x + dx + half, m.y + dy + 0.15, half - 0.02, 0.13) {
+                self.rides[i].way = -self.rides[i].way;
+                continue;
+            }
+            (self.rides[i].x, self.rides[i].y) = (self.rides[i].x + dx, self.rides[i].y + dy);
+            // Takes the player along, unless a wall or ceiling is in the way.
+            if self.riding == Some(i) && !self.blocked(self.x + dx, self.y + dy, HALF, self.tall()) {
+                (self.x, self.y) = (self.x + dx, self.y + dy);
+            }
+        }
+    }
+
     fn travel(&mut self, drop: bool) {
         let hy = self.tall();
         let to = self.x + self.vx * STEP;
@@ -526,7 +627,7 @@ impl Run {
         let was = self.y + hy;
         let to = self.y + self.vy * STEP;
         self.open_doors(self.x, to);
-        self.grounded = false;
+        (self.grounded, self.riding) = (false, None);
         if self.blocked(self.x, to, HALF, hy) {
             if self.vy > 0.0 {
                 self.y = (to + hy).floor() - hy - GAP;
@@ -540,6 +641,11 @@ impl Run {
             let over = |r: &Run| cells(r.x, top + 0.5, HALF, 0.1).any(|(x, y)| x >= 0 && y >= 0 && r.level.at(x as usize, y as usize) == Tile::Platform);
             if self.style == Style::Jump && self.vy >= 0.0 && !drop && was <= top + GAP && over(self) {
                 (self.y, self.vy, self.grounded) = (top - hy - GAP, 0.0, true);
+            } else if let Some(i) = self.rides.iter().position(|m| {
+                // A little slack, because the platform itself moved this step.
+                self.vy >= 0.0 && !drop && was <= m.y + 0.03 && to + hy >= m.y - GAP * 2.0 && self.x + HALF > m.x && self.x - HALF < m.x + m.long as f32
+            }).filter(|i| !self.blocked(self.x, self.rides[*i].y - hy - GAP, HALF, hy)) {
+                (self.y, self.vy, self.grounded, self.riding) = (self.rides[i].y - hy - GAP, 0.0, true, Some(i));
             } else {
                 self.y = to;
             }
@@ -586,6 +692,11 @@ impl Run {
                 }
                 // A little forgiving: only the points hurt.
                 Tile::Spikes if (self.x - mx).abs() < HALF + 0.28 && self.y + hy > my - 0.15 => self.hurt(),
+                Tile::Goal if self.foes.iter().any(|f| f.kind == Tile::Boss) => {
+                    if self.events.iter().all(|e| e.0 != Event::BossFirst) {
+                        self.events.push((Event::BossFirst, mx, my));
+                    }
+                }
                 Tile::Goal if self.all_coins && self.coins < self.total => {
                     if self.events.iter().all(|e| e.0 != Event::NotYet) {
                         self.events.push((Event::NotYet, mx, my));
@@ -636,6 +747,7 @@ impl Run {
                         (f.x, f.y) = (f.x + dx, f.y + dy);
                     }
                 }
+                Tile::Boss => self.move_boss(f),
                 _ => {
                     let (dx, dy) = (self.x - f.x, self.y - f.y);
                     let away = dx.hypot(dy);
@@ -649,7 +761,24 @@ impl Run {
         });
         let hy = self.tall();
         let mut hurt = false;
-        foes.retain(|f| {
+        foes.retain_mut(|f| {
+            if f.kind == Tile::Boss {
+                if f.dazed > 0.0 || (f.x - self.x).abs() > HALF + BIG - 0.16 || (f.y - self.y).abs() > hy + BIG - 0.1 {
+                    return true;
+                }
+                let hit = if jump { self.vy > 0.0 && self.y + hy < f.y - 0.3 } else { self.boost > 0.0 };
+                if !hit {
+                    hurt = true;
+                    return true;
+                }
+                if jump {
+                    (self.vy, self.jumped) = (rise(3.0), false);
+                }
+                (self.boost, self.safe) = (0.0, self.safe.max(0.9));
+                (f.health, f.dazed, f.hop) = (f.health - 1, 1.3, 2.0);
+                self.events.push((if f.health == 0 { Event::Beat } else { Event::Hit }, f.x, f.y));
+                return f.health > 0;
+            }
             if (f.x - self.x).abs() > HALF + 0.24 || (f.y - self.y).abs() > hy + 0.26 {
                 return true;
             }
@@ -668,6 +797,55 @@ impl Run {
         }
     }
 
+    /// Comes after the player, faster each time it is hit.
+    fn move_boss(&self, f: &mut Foe) {
+        f.dazed = (f.dazed - STEP).max(0.0);
+        let speed = (1.7 + 0.6 * (BOSS_HEALTH - f.health) as f32) * STEP;
+        let (dx, dy) = (self.x - f.x, self.y - f.y);
+        let awake = f.dazed == 0.0 && dx.hypot(dy) < 13.0;
+        if dx.abs() > 0.3 {
+            f.way = dx.signum();
+        }
+        if self.style == Style::Explore {
+            let long = dx.hypot(dy);
+            if awake && long > 0.05 {
+                for (x, y) in [(dx / long * speed, 0.0), (0.0, dy / long * speed)] {
+                    if !self.blocked(f.x + x, f.y + y, BIG - 0.05, BIG - 0.05) {
+                        (f.x, f.y) = (f.x + x, f.y + y);
+                    }
+                }
+            }
+            return;
+        }
+        f.fall = (f.fall + GRAVITY * STEP).min(15.0);
+        let to = f.y + f.fall * STEP;
+        // A little narrower than it looks, so it fits where it was drawn.
+        let wide = BIG - 0.1;
+        let level = |x: f32, y: f32| cells(x, y, wide, 0.02).any(|(x, y)| self.solid(x, y) || (x >= 0 && y >= 0 && self.level.at(x as usize, y as usize) == Tile::Platform));
+        if self.blocked(f.x, to, wide, BIG) || (f.fall >= 0.0 && f.y + BIG <= (to + BIG).floor() && level(f.x, to + BIG)) {
+            if f.fall > 0.0 {
+                let y = (to + BIG).floor() - BIG - GAP;
+                if y <= to && to - y < 0.5 {
+                    f.y = y;
+                }
+                f.hop -= STEP;
+                let step = f.x + f.way * speed;
+                // Stays on its ledge.
+                let front = cells(step + f.way * wide, f.y + BIG + 0.1, 0.02, 0.02).any(|(x, y)| self.solid(x, y) || (x >= 0 && y >= 0 && self.level.at(x as usize, y as usize) == Tile::Platform));
+                if awake && dx.abs() > 0.3 && front && !self.blocked(step, f.y, wide, BIG - 0.02) {
+                    f.x = step;
+                }
+                if awake && f.hop <= 0.0 {
+                    (f.fall, f.hop) = (rise(1.6), 2.4);
+                    return;
+                }
+            }
+            f.fall = 0.0;
+        } else {
+            f.y = to;
+        }
+    }
+
     fn hurt(&mut self) {
         if self.safe > 0.0 {
             return;
@@ -680,7 +858,7 @@ impl Run {
         }
         (self.x, self.y, self.vx, self.vy, self.safe, self.boost) = (self.back.0, self.back.1, 0.0, 0.0, 1.2, 0.0);
         for f in &mut self.foes {
-            (f.x, f.y, f.fall) = (f.home.0, f.home.1, 0.0);
+            (f.x, f.y, f.fall, f.hop) = (f.home.0, f.home.1, 0.0, 2.0);
         }
     }
 }
@@ -735,7 +913,7 @@ mod tests {
                         State::Over => continue,
                         State::Playing => {}
                     }
-                    let foes: i32 = n.foes.iter().map(|f| f.x as i32).sum();
+                    let foes: i32 = n.foes.iter().map(|f| f.x as i32 + f.health as i32 * 1000).sum::<i32>() + n.rides.iter().map(|m| ((m.x + m.y) as i32 * 2 + (m.way > 0.0) as i32) * 7).sum::<i32>();
                     if seen.len() < 150_000 && seen.insert(((n.x * 2.0) as i32, (n.y * 2.0) as i32, (n.vy / 5.0) as i32, n.keys, n.coins, foes)) {
                         line.push_back(n);
                     }
@@ -749,7 +927,22 @@ mod tests {
     fn the_starter_games_can_be_won() {
         for style in [Style::Jump, Style::Explore] {
             let g = starter(style);
-            assert!(can_be_won(&g, 0), "{style:?}");
+            for (n, l) in g.levels.iter().enumerate() {
+                // A long level is checked in two parts: up to the checkpoint, and on from there.
+                let Some((x, y, _)) = l.places().find(|p| p.2 == Tile::Check).filter(|_| n > 0) else {
+                    assert!(can_be_won(&g, n), "{style:?} level {}", n + 1);
+                    continue;
+                };
+                let (mut to, mut on) = (l.clone(), l.clone());
+                to.tiles.iter_mut().filter(|t| matches!(t, Tile::Boss | Tile::Goal)).for_each(|t| *t = Tile::Empty);
+                // Coins only give the search more to remember.
+                [&mut to, &mut on].into_iter().flat_map(|l| &mut l.tiles).filter(|t| **t == Tile::Coin).for_each(|t| *t = Tile::Empty);
+                to.put(x, y, Tile::Goal);
+                on.draw(x, y, Tile::Start);
+                for (part, level) in [("to", to), ("from", on)] {
+                    assert!(can_be_won(&Made { levels: vec![level], ..g.clone() }, 0), "{style:?} level {} {part} the checkpoint", n + 1);
+                }
+            }
             assert_eq!(g.levels[0].count(Tile::Start), 1);
         }
         for style in [Style::Jump, Style::Explore] {
@@ -859,12 +1052,99 @@ mod tests {
     }
 
     #[test]
+    fn moving_platforms_take_you_along() {
+        let mut r = Run::new(&game(Style::Jump, &["", "....P", "....mmm", "", "", ""]), 0, 1);
+        assert!(r.rides.len() == 1 && r.rides[0].long == 3 && r.level.count(Tile::Mover) == 0);
+        let (mut left, mut right) = (99.0f32, 0.0f32);
+        for i in 0..1200 {
+            r.step(STILL);
+            assert!(r.state == State::Playing, "fell off after {i} steps");
+            if i > 60 {
+                assert!(r.grounded, "stands still on it, step {i}");
+                (left, right) = (left.min(r.x), right.max(r.x));
+            }
+        }
+        assert!(right - left > 5.0, "carried from side to side: {left} to {right}");
+        let mut r = Run::new(&game(Style::Jump, &["", "", "", "", "....P", "....l", "", "", "", ""]), 0, 1);
+        let (mut top, mut low) = (99.0f32, 0.0f32);
+        for i in 0..1200 {
+            r.step(STILL);
+            if i > 60 {
+                assert!(r.grounded && r.state == State::Playing, "step {i}");
+                (top, low) = (top.min(r.y), low.max(r.y));
+            }
+        }
+        assert!(low - top > 5.0, "carried up and down: {top} to {low}");
+        // A ceiling stops the lift instead of pushing anyone into it.
+        let mut r = Run::new(&game(Style::Jump, &["...###", "", "", "....P", "....l", "", "", "", ""]), 0, 1);
+        for _ in 0..1200 {
+            r.step(STILL);
+            assert!(!r.blocked(r.x, r.y, HALF - 0.01, r.tall() - 0.01), "pushed into the ceiling");
+        }
+        // You can jump up through one, and drop off it.
+        let mut r = Run::new(&game(Style::Jump, &["", "llllll", "", "P", "######", "######"]), 0, 1);
+        r.rides[0].way = 0.0;
+        play(&mut r, 0.3, STILL);
+        play(&mut r, 1.2, Moves { jump: true, ..STILL });
+        assert!(r.riding == Some(0) && r.y < 9.0, "{}", r.y);
+        play(&mut r, 0.6, Moves { y: 1.0, ..STILL });
+        assert!((r.y - 11.56).abs() < 0.01, "{}", r.y);
+        assert!(can_be_won(&game(Style::Jump, &["", "P...........G", "##..mm.....##", "##.........##"]), 0), "the only way over is the platform");
+        assert!(!can_be_won(&game(Style::Jump, &["", "P...........G", "##.........##", "##.........##"]), 0));
+        assert!(Run::new(&game(Style::Explore, &["P.mm.l"]), 0, 1).rides.is_empty());
+    }
+
+    #[test]
+    fn a_boss_guards_the_finish() {
+        let g = game(Style::Jump, &["P", "", "", "B......G", "#########", "#########"]);
+        let mut r = Run::new(&g, 0, 3);
+        r.x = r.foes[0].x;
+        play(&mut r, 0.7, STILL);
+        assert!((r.foes[0].health, r.lives) == (2, 3) && r.foes[0].dazed > 0.0, "{:?}", r.foes);
+        let mut r = Run::new(&game(Style::Jump, &["P..B..#", "#######", "#######"]), 0, 3);
+        play(&mut r, 4.0, STILL);
+        assert!(r.lives < 3, "it comes and gets you");
+        let g = game(Style::Jump, &["#P.G", "####", "####"]);
+        let mut r = Run::new(&g, 0, 3);
+        r.foes.push(Foe { kind: Tile::Boss, x: 15.0, y: 3.0, way: 1.0, fall: 0.0, home: (15.0, 3.0), health: 1, dazed: 99.0, hop: 9.0 });
+        play(&mut r, 0.2, RIGHT);
+        for _ in 0..30 { r.step(RIGHT) }
+        assert_eq!(r.state, State::Playing, "closed while the boss is there");
+        r.foes.clear();
+        play(&mut r, 0.6, Moves { x: -1.0, ..STILL });
+        play(&mut r, 0.6, RIGHT);
+        assert_eq!(r.state, State::Won);
+        assert!(can_be_won(&game(Style::Jump, &["", "", "", "P.......B...G#", "##############", "##############"]), 0));
+        // It stays on its own ledge.
+        let mut r = Run::new(&game(Style::Jump, &["", "........B", "......#####", "", "P", "##", "##"]), 0, 3);
+        play(&mut r, 12.0, STILL);
+        assert!(r.foes.len() == 1 && r.foes[0].y < 9.0, "{:?}", r.foes);
+        // From above, running into it counts only with a spring's speed.
+        let mut r = Run::new(&game(Style::Explore, &["", "P.s.B..", ""]), 0, 3);
+        play(&mut r, 0.8, RIGHT);
+        assert!(r.foes[0].health == 2 && r.lives == 3, "{:?} {}", r.foes, r.lives);
+        let mut r = Run::new(&game(Style::Explore, &["", "P...B..", ""]), 0, 3);
+        play(&mut r, 0.8, RIGHT);
+        assert!(r.foes[0].health == 3 && r.lives == 2);
+    }
+
+    #[test]
+    fn a_time_limit_ends_the_level() {
+        let g = Made { limit: 2, ..starter(Style::Jump) };
+        let mut r = Run::new(&g, 0, 3);
+        play(&mut r, 1.9, STILL);
+        assert!(r.state == State::Playing && !r.too_late());
+        play(&mut r, 0.2, STILL);
+        assert!(r.state == State::Over && r.too_late() && r.lives == 3);
+    }
+
+    #[test]
     fn nobody_gets_through_walls_or_out_of_the_map() {
         // Mashes the buttons in an odd but repeatable way.
-        for (style, speed) in [(Style::Jump, 2), (Style::Explore, 2)] {
+        for (style, level) in [(Style::Jump, 0), (Style::Jump, 1), (Style::Explore, 0)] {
             let mut g = starter(style);
-            (g.speed, g.jump) = (speed, 2);
-            let (mut r, mut seed) = (Run::new(&g, 0, 9), 7u32);
+            (g.speed, g.jump) = (2, 2);
+            let (mut r, mut seed) = (Run::new(&g, level, 9), 7u32);
             let mut m = STILL;
             for i in 0..60_000 {
                 if i % 9 == 0 {
@@ -875,7 +1155,7 @@ mod tests {
                 r.lives = 9;
                 r.step(m);
                 if r.state == State::Won {
-                    r = Run::new(&g, 0, 9);
+                    r = Run::new(&g, level, 9);
                 }
                 assert!(r.x.is_finite() && (0.0..=r.level.width as f32).contains(&r.x), "{style:?} {}", r.x);
                 assert!(!r.blocked(r.x, r.y, HALF - 0.01, r.tall() - 0.01), "{style:?} inside a wall at {} {}", r.x, r.y);
@@ -901,7 +1181,7 @@ mod tests {
     #[test]
     fn sharing_brings_the_same_game_across() {
         for style in [Style::Jump, Style::Explore] {
-            let g = Made { name: "Jörg's \"cave\" 🎮".into(), by: "Me".into(), best: Some(3.0), id: "x".into(), all_coins: true, ..starter(style) };
+            let g = Made { name: "Jörg's \"cave\" 🎮".into(), by: "Me".into(), best: Some(3.0), id: "x".into(), all_coins: true, limit: 60, hat: 2, ..starter(style) };
             let code = g.code();
             assert!(code.len() < 1900, "fits in one chat message: {}", code.len());
             let back = Made::from_code(&format!("play this!\n{}\n{} \n", &code[..70], &code[70..])).unwrap();
@@ -922,10 +1202,10 @@ mod tests {
             format!("{MARK}{}", to_base64(&z.finish().unwrap().into_inner()))
         };
         let long = "P".repeat(5000);
-        let json = serde_json::json!({ "name": format!("a\u{7}\n{long}"), "world": 200, "hero": 99, "speed": 9, "jump": 9, "lives": 0, "best": 1.0, "levels": vec![vec!["P".repeat(300); 20]; 25] }).to_string();
+        let json = serde_json::json!({ "name": format!("a\u{7}\n{long}"), "world": 200, "hero": 99, "speed": 9, "jump": 9, "hat": 77, "limit": 60000, "lives": 0, "best": 1.0, "levels": vec![vec!["P".repeat(300); 20]; 25] }).to_string();
         let g = Made::from_code(&pack(&json)).unwrap();
         assert_eq!((g.name.chars().count(), g.levels.len(), g.levels[0].width, g.lives, g.speed), (40, 20, 200, 1, 2));
-        assert_eq!((g.levels[0].count(Tile::Start), g.best), (1, None));
+        assert_eq!((g.levels[0].count(Tile::Start), g.best, g.hat, g.limit), (1, None, 5, 600));
         play(&mut Run::new(&g, 99, g.lives), 0.2, RIGHT);
         let g = Made::from_code(&pack("{}")).unwrap();
         assert_eq!((g.levels.len(), g.name.as_str()), (1, "My game"));
