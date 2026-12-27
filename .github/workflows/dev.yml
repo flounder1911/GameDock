@@ -1,0 +1,82 @@
+# Makes the developer build whenever the dev branch changes, and offers it to GameDock Dev only.
+# The public app never looks at it. A release happens through main (see release.yml).
+name: Developer build
+
+on:
+  push:
+    branches: [dev]
+
+permissions:
+  contents: write
+
+# Several uploads in a row only need the last one built.
+concurrency:
+  group: dev
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: See whether there is anything new
+        id: look
+        run: |
+          git fetch --quiet origin main
+          # After a release dev is the same as main, and that code is built already.
+          if git diff --quiet origin/main HEAD; then
+            echo "This is what's released, so there is nothing to build."
+          else
+            echo "new=yes" >> "$GITHUB_OUTPUT"
+            echo "base=$(git merge-base origin/main HEAD)" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Reuse libraries from last time
+        if: steps.look.outputs.new == 'yes'
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: libraries-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: libraries-${{ runner.os }}-
+
+      - name: Test and build
+        if: steps.look.outputs.new == 'yes'
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+          # The Release button in GameDock Dev sends out exactly this upload.
+          GAMEDOCK_COMMIT: ${{ github.sha }}
+          GAMEDOCK_BASE: ${{ steps.look.outputs.base }}
+        run: |
+          cargo test --release
+          cargo test --release --features dev
+          cargo build --release --features dev
+          mkdir out
+          cp target/release/gamedock.exe out/GameDock-Dev-Setup.exe
+          if grep -qai 'webview2loader\.dll' out/GameDock-Dev-Setup.exe; then echo "::error::GameDock Dev needs WebView2Loader.dll"; exit 1; fi
+
+      - name: Offer it to GameDock Dev
+        if: steps.look.outputs.new == 'yes'
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1 | tr -d '\r')
+          sha=$(sha256sum out/GameDock-Dev-Setup.exe | cut -c1-64)
+          notes=$(git log -1 --format=%B | grep -vi '^co-authored-by:' || true)
+          jq -n --arg version "$version" --arg sha256 "$sha" --arg notes "$notes" '{version: $version, sha256: $sha256, notes: $notes}' > out/build.json
+          about="For the people who make GameDock. It changes often and can have bugs. Everyone else: take the newest version instead."
+          if ! gh release view dev > /dev/null 2>&1; then
+            gh release create dev --prerelease --target "$GITHUB_SHA" --title "GameDock Dev" --notes "$about"
+          fi
+          # The description goes last. Until then the app sees the old one, and refuses a program that doesn't match it.
+          gh release upload dev out/GameDock-Dev-Setup.exe --clobber
+          gh release upload dev out/build.json --clobber
