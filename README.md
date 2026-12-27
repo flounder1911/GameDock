@@ -31,6 +31,9 @@ After that, GameDock updates itself. When a new version is out, an **Update** bu
 - **Lists free games** that Epic and Steam are giving away, and popular free-to-play games.
 - **Blocks most ads** on the sites that open inside it, except on Nexus Mods. You can switch that off in Settings.
 - **Lets you make your own games.** Draw jump-and-run or explore levels, play them right there, and send them to friends as a code.
+- **Has a store of its own**, with games you get in one click. Games that cost money are sold on their own site, so GameDock never sees a payment.
+- **Keeps your collections and screenshots.** Group games however you like, and see the screenshots from all your games in one place.
+- **Helps you free up space.** See your biggest games and the ones you haven't played in a long time.
 - **Picks a game for you** when you can't decide.
 - **Installs mods with one click.** Minecraft mods from Modrinth are downloaded and installed with everything they need. Other sites open inside GameDock: press the site's own download button and GameDock does the rest.
 - **Installs mods you already downloaded** (.zip, .7z, .rar, .scs, .jar) and removes them again, putting back any file they replaced.
